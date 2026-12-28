@@ -53,6 +53,11 @@ a:focus-visible,
   align-items: center;
   gap: 24px;
 }
+.topbar-start {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
 .topbar button {
   justify-self: start;
 }
@@ -64,6 +69,26 @@ a:focus-visible,
   padding: 17px 32px;
   font-weight: bold;
   cursor: pointer;
+}
+#language-select {
+  border: 1px solid #777;
+  border-radius: 0;
+  padding: 12px 30px 12px 12px;
+  color: var(--ink);
+  background: #202124;
+  font: inherit;
+  cursor: pointer;
+}
+.language-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0,0,0,0);
+  white-space: nowrap;
+  border: 0;
 }
 .topbar nav {
   display: flex;
@@ -180,9 +205,6 @@ h2 {
 .calendar-label:before {
   content: '· ';
 }
-.calendar-label:after {
-  content: ' Вечности:';
-}
 .calendar-value {
   font: normal clamp(1.15rem,2vw,2.35rem) "DejaVu Sans",sans-serif;
   overflow-wrap: anywhere;
@@ -266,6 +288,12 @@ dialog {
   max-width: min(42rem,90vw);
   max-height: 85vh;
 }
+#about-dialog {
+  width: min(72rem, 92vw);
+  max-width: 92vw;
+  max-height: 90vh;
+  overflow-y: auto;
+}
 dialog::backdrop {
   background: #050506d9;
 }
@@ -288,6 +316,10 @@ dialog h2 {
   }
   .topbar button {
     padding: 12px;
+  }
+  #language-select {
+    padding: 8px 18px 8px 8px;
+    font-size: 12px;
   }
   .topbar nav {
     gap: 10px;
@@ -312,6 +344,10 @@ dialog h2 {
   .topbar button {
     padding: 10px 8px;
     font-size: 12px;
+  }
+  #language-select {
+    padding: 8px 15px 8px 5px;
+    font-size: 10px;
   }
   .topbar nav {
     gap: 4px;

@@ -1,6 +1,22 @@
 export const RADIX = (1n << 128n) - 1n;
 export const MAX_EXTRAPOLATION_MS = 600000;
 
+export function formatUptime(seconds) {
+  const days = seconds / 86400n;
+  const hours = seconds / 3600n % 24n;
+  const minutes = seconds / 60n % 60n;
+  const remainder = seconds % 60n;
+  const format = (value) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  return `${format(days)} дн. ${hours} ч. ${minutes} мин. ${remainder} сек.`;
+}
+
+export function uptimeAt(seconds, elapsedMs) {
+  return BigInt(seconds) +
+    BigInt(
+      Math.floor(Math.max(0, Math.min(MAX_EXTRAPOLATION_MS, elapsedMs)) / 1000),
+    );
+}
+
 function estimatedChecks(speed, elapsedMs) {
   if (!Number.isFinite(speed) || speed <= 0 || !Number.isFinite(elapsedMs)) {
     return 0n;

@@ -1,4 +1,10 @@
-import { createSynchronizer, interpolate, RADIX } from "./interpolation.js";
+import {
+  createSynchronizer,
+  formatUptime,
+  interpolate,
+  RADIX,
+  uptimeAt,
+} from "./interpolation.js";
 
 function equal(actual, expected) {
   if (String(actual) !== String(expected)) {
@@ -15,6 +21,18 @@ function state(overrides = {}) {
     ...overrides,
   };
 }
+Deno.test("uptime formats large decimal values and time units", () => {
+  equal(formatUptime(90061n), "1 дн. 1 ч. 1 мин. 1 сек.");
+  equal(
+    formatUptime(86400n * 1000000000000000n),
+    "1 000 000 000 000 000 дн. 0 ч. 0 мин. 0 сек.",
+  );
+});
+Deno.test("uptime interpolation uses elapsed time and is bounded", () => {
+  equal(uptimeAt("9007199254740993000", 1999), 9007199254740993001n);
+  equal(uptimeAt("0", -1000), 0n);
+  equal(uptimeAt("0", 700000), 600n);
+});
 Deno.test("interpolates completed checks", () => {
   equal(interpolate(state(), 1500).progress, 15n);
 });
