@@ -10,6 +10,8 @@ use tiny_http::{Header, Response, Server, StatusCode};
 
 const STATE_FILE: &str = "eternity_state.bin";
 const TEMP_FILE: &str = "eternity_state.tmp";
+const STATE_MARKER: [u8; 16] = [0xff; 16];
+const STATE_VERSION: u8 = 1;
 
 #[derive(Clone, PartialEq, Eq)]
 struct BigUint {
@@ -41,14 +43,61 @@ mod tests {
 
     #[test]
     fn calendar_carry() {
-        let mut cal = [0; 7];
+        let mut cal = [0; 8];
         cal[0] = u128::MAX - 1;
         advance_calendar(&mut cal);
         assert_eq!(cal[0], 0);
         assert_eq!(cal[1], 1);
-        let mut full = [u128::MAX - 1; 7];
+        let mut full = [u128::MAX - 1; 8];
+        full[7] = 4;
         advance_calendar(&mut full);
-        assert_eq!(full, [0; 7]);
+        assert_eq!(full, [0, 0, 0, 0, 0, 0, 0, 5]);
+        let mut full = [u128::MAX - 1; 8];
+        advance_calendar(&mut full);
+        assert_eq!(full, [0; 8]);
+    }
+
+    #[test]
+    fn legacy_state_migration() {
+        let old = [u128::MAX - 1, 2, 3, 4, 5, 6, 7];
+        let mut bytes = Vec::new();
+        for value in old {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&42u128.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        bytes.extend_from_slice(&9u128.to_le_bytes());
+        bytes.extend_from_slice(&10u128.to_le_bytes());
+        let (cal, iter, current) = read_state(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(&cal[..7], &old);
+        assert_eq!(cal[7], 0);
+        assert_eq!(iter, 42);
+        assert_eq!(current.limbs, vec![9, 10]);
+
+        let mut migrated = Vec::new();
+        write_state(&mut migrated, &cal, iter, &current).unwrap();
+        let (saved_cal, saved_iter, saved_current) =
+            read_state(&migrated[..], migrated.len() as u64).unwrap();
+        assert_eq!(saved_cal, cal);
+        assert_eq!(saved_iter, iter);
+        assert!(saved_current == current);
+    }
+
+    #[test]
+    fn versioned_state_round_trip_and_validation() {
+        let cal = [1, 2, 3, 4, 5, 6, 7, u128::MAX - 1];
+        let current = BigUint { limbs: vec![0, 3] };
+        let mut bytes = Vec::new();
+        write_state(&mut bytes, &cal, 17, &current).unwrap();
+        let (loaded, iter, number) = read_state(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(loaded, cal);
+        assert_eq!(iter, 17);
+        assert!(number == current);
+        let mut bad_version = bytes.clone();
+        bad_version[16] = STATE_VERSION + 1;
+        assert!(read_state(&bad_version[..], bad_version.len() as u64).is_err());
+        bytes.push(0);
+        assert!(read_state(&bytes[..], bytes.len() as u64).is_err());
     }
 
     #[test]
@@ -81,7 +130,7 @@ mod tests {
         .unwrap();
         drop(conn);
         let shared = Arc::new(RwLock::new(Snapshot::new(
-            &[0; 7],
+            &[0; 8],
             0,
             &BigUint::from_u128(1),
         )));
@@ -89,7 +138,7 @@ mod tests {
         assert_eq!(status, 200);
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["current_number"], "1");
-        assert_eq!(value["calendar"].as_array().unwrap().len(), 7);
+        assert_eq!(value["calendar"].as_array().unwrap().len(), 8);
         assert!(value["unix_seconds"].is_number());
         assert!(value["utc"].as_str().unwrap().ends_with('Z'));
         let (_, _, body) = response("/api/events", &shared, db);
@@ -238,7 +287,7 @@ fn collatz_converges(start: &BigUint, tortoise: &mut BigUint, hare: &mut BigUint
     true
 }
 
-fn advance_calendar(cal: &mut [u128; 7]) {
+fn advance_calendar(cal: &mut [u128; 8]) {
     for level in cal {
         if *level < u128::MAX - 1 {
             *level += 1;
@@ -249,10 +298,22 @@ fn advance_calendar(cal: &mut [u128; 7]) {
 }
 
 /// Атомарно сохраняет состояние в бинарный файл
-fn save_state(cal: &[u128; 7], iter: u128, current: &BigUint) -> io::Result<()> {
+fn save_state(cal: &[u128; 8], iter: u128, current: &BigUint) -> io::Result<()> {
     let mut file = File::create(TEMP_FILE)?;
+    write_state(&mut file, cal, iter, current)?;
+    file.sync_all()?;
+    fs::rename(TEMP_FILE, STATE_FILE)?;
+    Ok(())
+}
 
-    // 1. Сохраняем 7 разрядов календаря
+fn write_state(
+    mut file: impl Write,
+    cal: &[u128; 8],
+    iter: u128,
+    current: &BigUint,
+) -> io::Result<()> {
+    file.write_all(&STATE_MARKER)?;
+    file.write_all(&[STATE_VERSION])?;
     for &val in cal {
         file.write_all(&val.to_le_bytes())?;
     }
@@ -266,24 +327,39 @@ fn save_state(cal: &[u128; 7], iter: u128, current: &BigUint) -> io::Result<()> 
         file.write_all(&limb.to_le_bytes())?;
     }
 
-    file.sync_all()?;
-    fs::rename(TEMP_FILE, STATE_FILE)?;
     Ok(())
 }
 
 /// Загружает состояние с диска, если файл существует
-fn load_state() -> io::Result<Option<([u128; 7], u128, BigUint)>> {
-    let mut file = match File::open(STATE_FILE) {
+fn load_state() -> io::Result<Option<([u128; 8], u128, BigUint)>> {
+    let file = match File::open(STATE_FILE) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    let size = file.metadata()?.len();
+    read_state(file, size).map(Some)
+}
+
+fn read_state(mut file: impl Read, size: u64) -> io::Result<([u128; 8], u128, BigUint)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid saved state");
     let mut buf16 = [0u8; 16];
     let mut buf8 = [0u8; 8];
 
-    let mut cal = [0u128; 7];
-    for item in &mut cal {
+    file.read_exact(&mut buf16)?;
+    let mut cal = [0u128; 8];
+    let (first, levels, header_size) = if buf16 == STATE_MARKER {
+        let mut version = [0u8; 1];
+        file.read_exact(&mut version)?;
+        if version[0] != STATE_VERSION {
+            return Err(invalid());
+        }
+        (0, 8, 17u64)
+    } else {
+        cal[0] = u128::from_le_bytes(buf16);
+        (1, 7, 0u64)
+    };
+    for item in &mut cal[first..levels] {
         file.read_exact(&mut buf16)?;
         *item = u128::from_le_bytes(buf16);
         if *item > u128::MAX - 1 {
@@ -295,19 +371,18 @@ fn load_state() -> io::Result<Option<([u128; 7], u128, BigUint)>> {
     let iter = u128::from_le_bytes(buf16);
 
     file.read_exact(&mut buf8)?;
-    let len = u64::from_le_bytes(buf8) as usize;
+    let len = u64::from_le_bytes(buf8);
     if len == 0 {
         return Err(invalid());
     }
 
-    let remaining = file
-        .metadata()?
-        .len()
-        .checked_sub(136)
+    let remaining = size
+        .checked_sub(header_size + levels as u64 * 16 + 24)
         .ok_or_else(invalid)?;
-    if remaining != (len as u64).checked_mul(16).ok_or_else(invalid)? || iter == u128::MAX {
+    if remaining != len.checked_mul(16).ok_or_else(invalid)? || iter == u128::MAX {
         return Err(invalid());
     }
+    let len = usize::try_from(len).map_err(|_| invalid())?;
     let mut limbs = Vec::with_capacity(len);
     for _ in 0..len {
         file.read_exact(&mut buf16)?;
@@ -317,7 +392,7 @@ fn load_state() -> io::Result<Option<([u128; 7], u128, BigUint)>> {
     if limbs.last() == Some(&0) {
         return Err(invalid());
     }
-    Ok(Some((cal, iter, BigUint { limbs })))
+    Ok((cal, iter, BigUint { limbs }))
 }
 
 #[derive(Clone, Serialize)]
@@ -325,14 +400,14 @@ struct Snapshot {
     instance_id: String,
     sequence: u64,
     current_number: String,
-    calendar: [String; 7],
+    calendar: [String; 8],
     progress: String,
     speed: f64,
     running: bool,
 }
 
 impl Snapshot {
-    fn new(cal: &[u128; 7], iter: u128, current: &BigUint) -> Self {
+    fn new(cal: &[u128; 8], iter: u128, current: &BigUint) -> Self {
         Self {
             instance_id: format!(
                 "{}-{}",
@@ -349,7 +424,7 @@ impl Snapshot {
     }
     fn update(
         &mut self,
-        cal: &[u128; 7],
+        cal: &[u128; 8],
         iter: u128,
         current: &BigUint,
         speed: f64,
@@ -486,26 +561,6 @@ fn serve(server: Server, snapshot: Arc<RwLock<Snapshot>>, db: String) {
     }
 }
 
-fn draw_dashboard(cal: &[u128; 7], current: &BigUint, speed_millions: f64, first_draw: bool) {
-    if !first_draw {
-        print!("\x1B[10A");
-    }
-    println!("\x1B[2Kтекущее число:    {}", current.display());
-    println!(
-        "\x1B[2Kскорость:         {:.2} млн чисел/сек (60 FPS)",
-        speed_millions
-    );
-    println!("\x1B[2K");
-    println!("\x1B[2Kсекунды вечности: {}", cal[0]);
-    println!("\x1B[2Kминуты вечности:  {}", cal[1]);
-    println!("\x1B[2Kчасы вечности:    {}", cal[2]);
-    println!("\x1B[2Kдни вечности:     {}", cal[3]);
-    println!("\x1B[2Kнедели вечности:  {}", cal[4]);
-    println!("\x1B[2Kмесяцы вечности:  {}", cal[5]);
-    println!("\x1B[2Kгоды вечности:    {}", cal[6]);
-    io::stdout().flush().unwrap();
-}
-
 fn main() {
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -547,7 +602,7 @@ fn main() {
             }
             None => {
                 println!("[INFO] Файл сохранения не найден. Начинаем вечность с начала.\n");
-                ([0u128; 7], 0u128, BigUint::from_u128(1))
+                ([0u128; 8], 0u128, BigUint::from_u128(1))
             }
         };
 
@@ -559,7 +614,6 @@ fn main() {
     let mut tortoise = BigUint::from_u128(1);
     let mut hare = BigUint::from_u128(1);
 
-    let mut first_draw = true;
     let frame_duration = Duration::from_micros(16_667);
     let save_interval = Duration::from_secs(5);
 
@@ -572,7 +626,7 @@ fn main() {
             if iter & 0xFFF == 0 {
                 let now = Instant::now();
 
-                // Обновление экрана (60 FPS)
+                // Публикация снимка и измеренной скорости.
                 let elapsed_frame = now.duration_since(last_frame);
                 if elapsed_frame >= frame_duration {
                     let speed =
@@ -584,8 +638,6 @@ fn main() {
                         speed * 1_000_000.0,
                         true,
                     );
-                    draw_dashboard(&cal, &current, speed, first_draw);
-                    first_draw = false;
                     last_frame = now;
                     checks_since_frame = 0;
                 }

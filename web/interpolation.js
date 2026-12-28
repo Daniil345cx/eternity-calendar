@@ -1,14 +1,28 @@
 export const RADIX = (1n << 128n) - 1n;
-export const MAX_EXTRAPOLATION_MS = 10000;
+export const MAX_EXTRAPOLATION_MS = 600000;
+
+function estimatedChecks(speed, elapsedMs) {
+  if (!Number.isFinite(speed) || speed <= 0 || !Number.isFinite(elapsedMs)) {
+    return 0n;
+  }
+  const micros = BigInt(
+    Math.floor(Math.max(0, Math.min(MAX_EXTRAPOLATION_MS, elapsedMs)) * 1000),
+  );
+  const [mantissa, exponent = "0"] = speed.toString().toLowerCase().split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  const digits = BigInt(whole + fraction);
+  const power = Number(exponent) - fraction.length;
+  return power >= 0
+    ? digits * 10n ** BigInt(power) * micros / 1000000n
+    : digits * micros / (1000000n * 10n ** BigInt(-power));
+}
 
 export function interpolate(state, elapsedMs) {
   const calendar = state.calendar.map(BigInt);
   let progress = BigInt(state.progress);
-  const elapsed = Math.max(0, Math.min(MAX_EXTRAPOLATION_MS, elapsedMs));
-  const estimate = state.running && Number.isFinite(state.speed) && state.speed > 0
-    ? Math.floor(state.speed * elapsed / 1000) : 0;
-  if (!Number.isSafeInteger(estimate) || estimate <= 0) return { calendar, progress };
-  progress += BigInt(estimate);
+  const estimate = state.running ? estimatedChecks(state.speed, elapsedMs) : 0n;
+  const current = BigInt(state.current_number) + estimate;
+  progress += estimate;
   let carry = progress / RADIX;
   progress %= RADIX;
   for (let i = 0; i < calendar.length && carry > 0n; i++) {
@@ -16,12 +30,15 @@ export function interpolate(state, elapsedMs) {
     calendar[i] = value % RADIX;
     carry = value / RADIX;
   }
-  return { calendar, progress };
+  return { calendar, progress, current };
 }
 
-const CYCLE = RADIX ** 8n;
+const CYCLE = RADIX ** 9n;
 function position(result) {
-  return result.calendar.reduceRight((total, digit) => total * RADIX + digit, 0n) * RADIX + result.progress;
+  return result.calendar.reduceRight(
+        (total, digit) => total * RADIX + digit,
+        0n,
+      ) * RADIX + result.progress;
 }
 function ahead(a, b) {
   const distance = (position(a) - position(b) + CYCLE) % CYCLE;
@@ -45,15 +62,37 @@ export function createSynchronizer() {
       state = next;
       receivedAt = now;
       const incoming = interpolate(next, 0);
-      floor = previous && ahead(previous, incoming) ? previous : null;
+      floor = previous
+        ? {
+          calendar: ahead(previous, incoming)
+            ? previous.calendar
+            : incoming.calendar,
+          progress: ahead(previous, incoming)
+            ? previous.progress
+            : incoming.progress,
+          current: previous.current > incoming.current
+            ? previous.current
+            : incoming.current,
+        }
+        : null;
       return true;
     },
     value(now) {
       if (!state) return null;
       const value = interpolate(state, now - receivedAt);
-      if (floor && ahead(floor, value)) return floor;
+      if (floor) {
+        const calendarHeld = ahead(floor, value);
+        const currentHeld = floor.current > value.current;
+        if (calendarHeld || currentHeld) {
+          return {
+            calendar: calendarHeld ? floor.calendar : value.calendar,
+            progress: calendarHeld ? floor.progress : value.progress,
+            current: currentHeld ? floor.current : value.current,
+          };
+        }
+      }
       floor = null;
       return value;
-    }
+    },
   };
 }

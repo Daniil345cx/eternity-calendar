@@ -1,27 +1,68 @@
 <!doctype html>
 <html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101c1b">
-  <meta name="description" content="Календарь вечности: наблюдение за проверкой гипотезы Коллатца.">
-  <title>Календарь вечности</title>
-  <link rel="stylesheet" href="/style.css">
-  <link rel="stylesheet" href="/dialog.css">
-  <link rel="stylesheet" href="/cosmos.css">
-  <script type="module" src="/app.min.js"></script>
-</head>
-<body>
-  <div class="page">
-    <header class="topbar"><button id="about-open" type="button">Что это?</button><nav aria-label="Исходный код"><a id="source-link" hidden target="_blank" rel="noopener noreferrer">Frontend</a> <a id="repository-link" hidden target="_blank" rel="noopener noreferrer">Backend</a></nav></header>
-    <main id="top">
-      <section class="intro" aria-labelledby="title"><div><p class="eyebrow">ГИПОТЕЗА КОЛЛАТЦА / 3N + 1</p><h1 id="title">Календарь<br>Вечности</h1></div></section>
-      <div class="panels">
-      <section class="dashboard" aria-labelledby="calendar-title"><div class="section-heading"><div><p class="eyebrow">НАБЛЮДЕНИЕ В РЕАЛЬНОМ ВРЕМЕНИ</p><h2 id="calendar-title">Календарь вечности<span class="accent">.</span></h2></div><div id="status" class="status" role="status" aria-live="polite"><span class="status-dot"></span><span id="status-text">Подключение</span></div></div><div id="calendar" class="calendar" aria-label="Разряды календаря вечности"></div><div class="progress-block"><div class="progress-label"><span>ПРОГРЕСС ТЕКУЩЕЙ СЕКУНДЫ</span><span id="progress-value">—</span></div><div class="track" role="progressbar" aria-label="Прогресс текущей секунды" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar"><div id="progress-fill"></div></div><p class="caption">Одна секунда вечности = 2¹²⁸ − 1 проверенных чисел. Календарь и прогресс между снимками являются оценкой.</p></div><div class="metrics"><div><span>ТЕКУЩЕЕ ЧИСЛО</span><strong id="current">—</strong><small>Последнее полученное значение</small></div><div><span>СКОРОСТЬ ПРОВЕРКИ</span><strong id="speed">—</strong><small>чисел / сек</small></div><div><span>СПРАВОЧНО: UTC СЕРВЕРА</span><strong id="utc">—</strong><small id="unix">Ожидание данных</small></div></div><p id="sync-time">Последняя синхронизация: ожидание</p><p id="connection-note" class="connection-note" hidden>Данные устарели; показана ограниченная оценка.</p></section>
-      <section class="events" aria-labelledby="events-title"><div class="events-header"><div><p class="eyebrow">ХРОНИКА</p><h2 id="events-title">События<span class="accent">.</span></h2></div></div><div id="events-list" tabindex="0" aria-live="polite"><p class="empty">Загружаем события…</p></div></section></div>
-    </main><footer><span>КАЛЕНДАРЬ ВЕЧНОСТИ</span><a href="#top">НАВЕРХ ↑</a></footer>
-  </div>
-  <dialog id="event-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description"><div class="dialog-header"><p class="eyebrow">ХРОНИКА / СОБЫТИЕ</p><button id="dialog-close" type="button" aria-label="Закрыть диалог">×</button></div><h2 id="dialog-title"></h2><p id="dialog-date" class="dialog-date"></p><p id="dialog-description"></p></dialog>
-  <dialog id="about-dialog" aria-labelledby="about-title"><h2 id="about-title">Что это?</h2><p>Программа последовательно проверяет числа по правилу Коллатца: чётное делится на два, нечётное умножается на три с прибавлением единицы. Достижение меньшего числа завершает проверку; неизвестный цикл останавливает расчёт. Бесконечный рост алгоритм обнаружить не гарантирует.</p><p>После 2¹²⁸ − 1 проверок проходит одна секунда Вечности. Семь уровней календаря не связаны с обычным временем. Скорость измеряет сам процесс в проверках в секунду. Между снимками календарь показывает оценку, а текущее число остаётся точным значением последнего снимка.</p><p>UTC и UNIX — отдельные справочные реальные часы сервера.</p><button id="about-close" type="button">Закрыть</button></dialog>
-</body>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101114">
+    <meta name="description"
+      content="Календарь вечности: наблюдение за проверкой гипотезы Коллатца.">
+    <title>Календарь вечности</title>
+    <link rel="stylesheet" href="/dialog.css">
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.min.js"></script>
+  </head>
+  <body>
+    <div class="page">
+      <header class="topbar">
+        <button id="about-open" type="button">Что это?</button>
+        <h1 id="title">Календарь вечности</h1>
+        <nav aria-label="Исходный код">
+          <span id="source-unavailable" title="Адрес исходного кода не настроен">Исходный код</span>
+          <a id="source-link" hidden target="_blank" rel="noopener noreferrer">Исходный код</a>
+          <a id="repository-link" hidden target="_blank" rel="noopener noreferrer">Исходный код backend</a>
+        </nav>
+      </header>
+      <main id="top">
+        <div class="panels">
+          <section class="dashboard" aria-labelledby="calendar-title">
+            <div class="section-heading">
+              <h2 id="calendar-title">Календарь</h2>
+              <div id="status" class="status" role="status"
+                aria-live="polite"><span class="status-dot"></span><span id="status-text">Подключение</span></div>
+            </div>
+            <div
+              class="current-block"><span class="label">Текущее число</span><strong id="current-number">—</strong><small>Последний снимок: <span id="authoritative-number">—</span></small></div>
+            <div
+              class="calendar-heading"><span>Текущее время Вечности</span></div>
+            <div id="calendar" class="calendar"
+              aria-label="Разряды календаря вечности"></div>
+            <div class="reference">
+              <div><span class="label">UTC (Гринвич)</span><strong id="utc">—</strong></div>
+              <div><span class="label">UNIX-время</span><strong id="unix">Ожидание данных</strong></div>
+            </div>
+            <p id="sync-time">Последняя синхронизация: ожидание</p>
+            <p id="prediction-warning" class="connection-note" role="status"
+              hidden></p>
+          </section>
+          <section class="events" aria-labelledby="events-title">
+            <div class="events-header"><h2 id="events-title">Будущие события</h2></div>
+            <div id="events-list" tabindex="0" role="region"
+              aria-label="Список будущих событий" aria-live="polite">
+              <p class="empty">Загружаем события…</p>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+    <dialog id="event-dialog" aria-labelledby="dialog-title"
+      aria-describedby="dialog-description">
+      <div
+        class="dialog-header"><p class="eyebrow">Событие</p><button id="dialog-close" type="button" aria-label="Закрыть диалог">×</button></div>
+      <h2 id="dialog-title"></h2>
+      <p id="dialog-date" class="dialog-date"></p>
+      <p id="dialog-description"></p>
+    </dialog>
+    <dialog id="about-dialog"
+      aria-labelledby="about-title"><h2 id="about-title">Что это?</h2><p>Программа последовательно проверяет числа по правилу Коллатца: чётное делится на два, нечётное умножается на три с прибавлением единицы. Достижение меньшего числа завершает проверку; неизвестный цикл останавливает расчёт. Бесконечный рост алгоритм обнаружить не гарантирует.</p><p>После 2¹²⁸ − 1 проверок проходит одна секунда Вечности. Восемь уровней календаря не связаны с обычным временем. Текущее число и календарь между снимками прогнозируются по скорости вычисления; отдельно показано точное число последнего снимка. Прогноз останавливается после десяти минут без новых данных.</p><p>UTC и UNIX — отдельные справочные реальные часы сервера.</p><button id="about-close" type="button">Закрыть</button></dialog>
+  </body>
 </html>

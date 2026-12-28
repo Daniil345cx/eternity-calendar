@@ -1,5 +1,13 @@
-// The sources use one statement per line and no multiline strings or comments.
-const interpolation = (await Deno.readTextFile('interpolation.js')).replace(/^export /gm, '');
-const app = (await Deno.readTextFile('app.js')).replace(/^import .*\n/, '');
-const minified = [interpolation, app].join('\n').split('\n').map((line) => line.trim()).filter(Boolean).join(' ');
-await Deno.writeTextFile('app.min.js', minified + '\n');
+// Bundle the two local modules; keep line breaks to preserve JavaScript semantics.
+const interpolation = (await Deno.readTextFile("interpolation.js")).replace(
+  /^export /gm,
+  "",
+);
+const app = (await Deno.readTextFile("app.js")).replace(
+  /^import\s*\{[^}]*\}\s*from\s*["']\.\/interpolation\.js["'];\s*/,
+  "",
+);
+const minified = [interpolation, app].join("\n").split("\n").map((line) =>
+  line.trim()
+).filter(Boolean).join("\n");
+await Deno.writeTextFile("app.min.js", minified + "\n");
