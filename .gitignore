@@ -1,0 +1,5 @@
+/target
+/eternity_state.bin
+/eternity_state.tmp
+/eternity_state.lock
+/eternity_events.sqlite3*
