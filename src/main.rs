@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::OnceLock;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -370,14 +370,17 @@ mod tests {
         ));
         let db = path.to_str().unwrap();
         init_db(db).unwrap();
-        assert!(events(db).unwrap().is_empty());
-        let conn = rusqlite::Connection::open(db).unwrap();
-        conn.execute(
-            "INSERT INTO events VALUES (1, 'title', 'description', 'start', 'end', 2)",
-            [],
-        )
-        .unwrap();
-        drop(conn);
+        let conn = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open(db).unwrap(),
+        ));
+        assert!(events(&conn).unwrap().is_empty());
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO events VALUES (1, 'title', 'description', 'start', 'end', 2)",
+                [],
+            )
+            .unwrap();
         let shared = Arc::new(RwLock::new(Snapshot::new(
             &[0; 8],
             0,
@@ -387,7 +390,7 @@ mod tests {
             previous_nanos: 9007199254740993000000000,
             started: Instant::now(),
         };
-        let (status, _, body) = response("/api/state", &shared, db, &uptime);
+        let (status, _, body) = response("/api/state", &shared, &conn, &uptime);
         assert_eq!(status, 200);
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["current_number"], "1");
@@ -395,10 +398,10 @@ mod tests {
         assert_eq!(value["calendar"].as_array().unwrap().len(), 8);
         assert!(value["unix_seconds"].is_number());
         assert!(value["utc"].as_str().unwrap().ends_with('Z'));
-        let (_, _, body) = response("/api/events", &shared, db, &uptime);
+        let (_, _, body) = response("/api/events", &shared, &conn, &uptime);
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value[0]["title"], "title");
-        assert_eq!(response("/api/unknown", &shared, db, &uptime).0, 404);
+        assert_eq!(response("/api/unknown", &shared, &conn, &uptime).0, 404);
         fs::remove_file(path).unwrap();
     }
 
@@ -1092,8 +1095,8 @@ fn init_db(path: &str) -> rusqlite::Result<()> {
     rusqlite::Connection::open(path)?.execute_batch("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL, display_order INTEGER NOT NULL);")
 }
 
-fn events(path: &str) -> rusqlite::Result<Vec<Event>> {
-    let conn = rusqlite::Connection::open(path)?;
+fn events(conn: &Arc<std::sync::Mutex<rusqlite::Connection>>) -> rusqlite::Result<Vec<Event>> {
+    let conn = conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
     let mut stmt = conn.prepare("SELECT id, title, description, start_time, end_time, display_order FROM events ORDER BY display_order, id")?;
     let rows = stmt.query_map([], |r| {
         Ok(Event {
@@ -1111,7 +1114,7 @@ fn events(path: &str) -> rusqlite::Result<Vec<Event>> {
 fn response(
     path: &str,
     snapshot: &Arc<RwLock<Snapshot>>,
-    db: &str,
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
     uptime: &Uptime,
 ) -> (u16, &'static str, Vec<u8>) {
     let json = |value: serde_json::Value| {
@@ -1155,27 +1158,28 @@ fn response(
         }
         path => {
             let relative = if path == "/" {
-                "index.html"
+                Path::new("index.html").to_path_buf()
             } else {
-                path.trim_start_matches('/')
+                let request_path = path.strip_prefix('/').unwrap_or(path);
+                let mut relative = Path::new("").to_path_buf();
+                for component in Path::new(request_path).components() {
+                    match component {
+                        Component::Normal(part) => relative.push(part),
+                        _ => return (404, "text/plain; charset=utf-8", b"Not found".to_vec()),
+                    }
+                }
+                relative
             };
-            if relative
-                .split('/')
-                .any(|part| part.starts_with('.') || part.contains('\\'))
-            {
+            if relative.as_os_str().is_empty() {
                 return (404, "text/plain", b"Not found".to_vec());
             }
             let file = ["web/dist", "web"]
                 .iter()
-                .find_map(|root| fs::read(Path::new(root).join(relative)).ok());
+                .find_map(|root| fs::read(Path::new(root).join(&relative)).ok());
             match file {
                 Some(data) => (
                     200,
-                    match Path::new(relative)
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                    {
+                    match relative.extension().and_then(|s| s.to_str()).unwrap_or("") {
                         "html" => "text/html; charset=utf-8",
                         "js" => "text/javascript; charset=utf-8",
                         "css" => "text/css; charset=utf-8",
@@ -1193,7 +1197,12 @@ fn response(
     }
 }
 
-fn serve(server: Server, snapshot: Arc<RwLock<Snapshot>>, db: String, uptime: Arc<Uptime>) {
+fn serve(
+    server: Server,
+    snapshot: Arc<RwLock<Snapshot>>,
+    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    uptime: Arc<Uptime>,
+) {
     for request in server.incoming_requests() {
         let (status, content_type, body) = if request.method() == &tiny_http::Method::Get {
             response(request.url(), &snapshot, &db, &uptime)
@@ -1220,8 +1229,12 @@ fn main() {
         .expect("Cannot open state lock");
     lock.try_lock_exclusive()
         .expect("Another process owns the state file");
-    let db = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "eternity_events.sqlite3".into());
-    init_db(&db).expect("Cannot initialize SQLite database");
+    let db_path =
+        std::env::var("DATABASE_PATH").unwrap_or_else(|_| "eternity_events.sqlite3".into());
+    init_db(&db_path).expect("Cannot initialize SQLite database");
+    let db = Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open(&db_path).expect("Cannot open SQLite database"),
+    ));
     let address = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let server =
         Server::http(&address).unwrap_or_else(|e| panic!("Cannot listen on {address}: {e}"));
@@ -1317,12 +1330,7 @@ fn main() {
                     current.display()
                 );
                 println!("\r[SPEED] 0 numbers/s");
-                loop {
-                    std::thread::sleep(save_interval);
-                    if let Err(e) = save_state(&cal, start_iter, &current, &uptime) {
-                        eprintln!("[ERROR] Saving state: {e}");
-                    }
-                }
+                break;
             }
             Ok(None) => {
                 if let Err(e) = save_state(&cal, start_iter, &current, &uptime) {
@@ -1337,12 +1345,7 @@ fn main() {
                     current.display()
                 );
                 println!("\r[SPEED] 0 numbers/s");
-                loop {
-                    std::thread::sleep(save_interval);
-                    if let Err(e) = save_state(&cal, start_iter, &current, &uptime) {
-                        eprintln!("[ERROR] Saving state: {e}");
-                    }
-                }
+                break;
             }
         };
         checks_since_frame = checks_since_frame.saturating_add(processed);
