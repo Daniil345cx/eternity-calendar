@@ -1,3 +1,5 @@
+/*! SPDX-License-Identifier: AGPL-3.0-only */
+
 export const RADIX = (1n << 128n) - 1n;
 export const MAX_EXTRAPOLATION_MS = 600000;
 

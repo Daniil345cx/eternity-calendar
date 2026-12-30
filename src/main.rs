@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use fs2::FileExt;
 use pbkdf2::pbkdf2_hmac;
 use rusqlite::OptionalExtension;
