@@ -22,7 +22,7 @@ const translations = {
     offlineWarning: "Нет связи: показана ограниченная оценка.",
     noData: "Нет данных", retry: "Не удалось получить данные сервера. Повторяем подключение.",
     noTitle: "Без названия", noEvents: "Пока событий нет. Вечность только начинается.",
-    eventsError: "Не удалось загрузить события.", what: "Это календарь Вечности. Его смысл не в том чтобы измерять время, а скорее показать, насколько велика и непостижима Вечность.",
+    eventsError: "Не удалось загрузить события.", comments: "Комментарии", comment: "Комментарий", commentWarning: "Предупреждение! Комментарии вечны, их нельзя удалить или изменить!", postComment: "Зафиксировать в Вечности", login: "Войти", register: "Создать аккаунт", nickname: "Ник", password: "Пароль", newPassword: "Новый пароль", accountMenu: "Меню аккаунта", logout: "Выйти", changePassword: "Сменить пароль", deleteAccount: "Удалить аккаунт", confirmDelete: "Подтвердить удаление", currentPassword: "Текущий пароль", deletePrompt: "Введите пароль для подтверждения.", deleteConfirm: (name) => `Удалить аккаунт «${name}»? Его комментарии останутся анонимными.`, deleteTitle: "Удаление аккаунта", changePasswordTitle: "Смена пароля", wrongDeletePassword: "Неверный пароль. Аккаунт не удалён.", wrongCurrentPassword: "Текущий пароль неверен.", passwordTooShort: "Новый пароль должен содержать не менее 10 символов.", accountUnavailable: "Ник занят или данные не подходят (пароль от 10 символов).", wrongLogin: "Неверный ник или пароль.", anonymousHint: "Без входа комментарий будет анонимным", published: "Комментарий опубликован.", publishFailed: "Не удалось опубликовать. Проверьте введённые данные.", loadCommentsFailed: "Не удалось загрузить комментарии.", noComments: "Комментариев пока нет.", reply: "Ответить", replyTo: "Ответ пользователю", sendReply: "Отправить ответ", replyFailed: "Не удалось отправить ответ", voteFor: "За", voteAgainst: "Против", rating: "Рейтинг", safetyTitle: "Предупреждение о визуальных эффектах", safetyWarning: "Внимание! На странице используются быстро меняющиеся визуальные элементы (счётчик проверенных чисел), которые могут вызвать дискомфорт или приступы у людей с фотосенситивной эпилепсией", safetySlow: "Да, я эпилептик (1 кадр/сек)", safetyFast: "Нет, я не эпилептик", slowCounter: "Щадящий счётчик (1 кадр/сек)", fastCounter: "Быстрый счётчик", counterAria: "Переключить частоту обновления счётчика", what: "Это календарь Вечности. Его смысл не в том чтобы измерять время, а скорее показать, насколько велика и непостижима Вечность.",
     about1: "Принцип работы: на сервере, на одном ядре работает программа, которая по одному перебирает числа от 1 до... очень большого числа. Проверка идёт на контрпримеры к гипотезе Коллатца - задаче с крайне простой формулировкой - мы берём число, и если оно чётное, то делим на 2, если не чётное умножаем на 3 и прибавляем 1. Если повторять операцию, то в конце концов, как утверждает гипотеза, все числа окажутся в цикле 4 -> 2 -> 1. Однако, никто ещё не доказал, что все числа приходят к этому циклу - они могут расти до бесконечности или образовывать другие большие циклы. Именно такие числа и ищет сервер, пропуская заведомо неподходящие варианты (например, чётные и числа вида 4n+1).",
     about2: "Когда перебор доходит до 2^128, то счётчик секунд обновляется и прибавляет 1. При этом перебор не сбрасывается, а ищет контрпримеры дальше, и всякий раз когда число становится становится кратно 2^128, добавляется секунда. Но число 2^128 столь огромно, что 1 секунда пройдёт тогда, когда уже погаснут все звёзды и Вселенная погрузится во тьму. Каждая последующая величина - минуты, часы, дни и т.д. - это 2^128 предыдущей. Это очень много. Смысла описывать то насколько это много нет - лучше для этого подходит график космологических событий справа. Для удобства так же приведены время по Гринвичу и UNIX-время.",
     about3: "При этом реально использовать его для определения времени не стоит - скорость непостоянна, сервер работает не всё время и иногда перезагружается, при нахождении контрпримера сайт полностью остановится (после чего скорее всего больше никогда не заработает снова), а почти все события во Вселенной произойдут ещё до 1 секунды Вечности. Поэтому для удобства все даты Вечности указываются с числом, которое при условии неизменной скорости и непрерывной работе будет проверено.",
@@ -40,7 +40,7 @@ const translations = {
     staleWarning: "No new snapshot for 10 minutes: prediction has stopped.",
     offlineWarning: "Disconnected: showing a limited estimate.", noData: "No data",
     retry: "Could not get server data. Retrying connection.", noTitle: "Untitled",
-    noEvents: "No events yet. Eternity is just beginning.", eventsError: "Could not load events.",
+    noEvents: "No events yet. Eternity is just beginning.", eventsError: "Could not load events.", comments: "Comments", comment: "Comment", commentWarning: "Warning! Comments are permanent and cannot be deleted or edited.", postComment: "Commit to Eternity", login: "Sign in", register: "Create account", nickname: "Nickname", password: "Password", newPassword: "New password", accountMenu: "Account menu", logout: "Sign out", changePassword: "Change password", deleteAccount: "Delete account", confirmDelete: "Confirm deletion", currentPassword: "Current password", deletePrompt: "Enter your password to confirm.", deleteConfirm: (name) => `Delete account “${name}”? Its comments will remain anonymous.`, deleteTitle: "Delete account", changePasswordTitle: "Change password", wrongDeletePassword: "Incorrect password. The account was not deleted.", wrongCurrentPassword: "Current password is incorrect.", passwordTooShort: "The new password must be at least 10 characters.", accountUnavailable: "Nickname is taken or the details are invalid (password must be at least 10 characters).", wrongLogin: "Incorrect nickname or password.", anonymousHint: "Comments are anonymous when signed out", published: "Comment published.", publishFailed: "Could not publish. Check the submitted fields.", loadCommentsFailed: "Could not load comments.", noComments: "No comments yet.", reply: "Reply", replyTo: "Reply to", sendReply: "Post reply", replyFailed: "Could not post reply", voteFor: "Upvote", voteAgainst: "Downvote", rating: "Rating", safetyTitle: "Visual effects warning", safetyWarning: "Warning! This page uses rapidly changing visual elements (the checked-number counter), which may cause discomfort or seizures in people with photosensitive epilepsy.", safetySlow: "Yes, I have epilepsy (1 frame/sec)", safetyFast: "No, I do not have epilepsy", slowCounter: "Reduced-motion counter (1 frame/sec)", fastCounter: "Fast counter", counterAria: "Toggle counter update frequency",
     what: "This is the Eternity Calendar. Its purpose is not to measure time, but to show how vast and incomprehensible eternity is.",
     about1: "How it works: a program runs on a single server core, checking numbers one by one from 1 up to a very large number. It searches for counterexamples to the Collatz conjecture, a problem with a remarkably simple rule: take a number; if it is even, divide it by 2, and if it is odd, multiply it by 3 and add 1. Repeating this operation is conjectured to eventually bring every number into the 4 -> 2 -> 1 cycle. No one has proved this: numbers might grow without bound or form other, longer cycles. The server searches for such numbers while skipping candidates known not to qualify (for example, even numbers and numbers of the form 4n+1).",
     about2: "Whenever the search reaches 2^128, the Eternity-seconds counter increases by one. The search does not reset; it continues looking for counterexamples, adding a second each time another 2^128 numbers have been checked. 2^128 is so enormous that one Eternity second would pass only after all stars have gone out and the Universe has fallen into darkness. Each next unit—minutes, hours, days, and so on—is 2^128 times the previous one. The cosmological events on the right are a better way to convey that scale. Greenwich time and UNIX time are also shown for reference.",
@@ -48,9 +48,11 @@ const translations = {
     about4: "If the server connection is lost, the numbers keep advancing using the latest known processing speed. The counter synchronizes again as soon as the connection is restored.",
   },
 };
+const safetyLanguage = navigator.language.toLowerCase().startsWith("ru") ? "ru" : "en";
 let language = "ru";
 try {
-  language = localStorage.getItem("eternity-language") === "en" ? "en" : "ru";
+  const savedLanguage = localStorage.getItem("eternity-language");
+  language = savedLanguage === "en" || (!savedLanguage && navigator.language.toLowerCase().startsWith("en")) ? "en" : "ru";
 } catch { /* Storage may be disabled; Russian remains the default. */ }
 const labelsByLanguage = {
   ru: ["Секунды Вечности", "Минуты Вечности", "Часы Вечности", "Дни Вечности", "Недели Вечности", "Месяцы Вечности", "Годы Вечности", "Эпохи Вечности"],
@@ -91,11 +93,274 @@ let frozenUptime = null;
 let uptimeSeconds = null;
 let uptimeReceivedAt = 0;
 const synchronizer = createSynchronizer();
+const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
+let counterMode = document.cookie.split(";").map((item) => item.trim()).find((item) => item.startsWith("eternity-counter="))?.split("=")[1] || null;
+if (counterMode !== "slow" && counterMode !== "fast") counterMode = null;
+let lastVisualFrame = 0;
+let replyTo = null;
+let commentsCache = [];
+let account = null;
+let accountMode = "login";
+let voterKey;
+try {
+  voterKey = localStorage.getItem("eternity-voter-key");
+  if (!voterKey) {
+    voterKey = crypto.randomUUID().replaceAll("-", "");
+    localStorage.setItem("eternity-voter-key", voterKey);
+  }
+} catch {
+  voterKey = crypto.randomUUID().replaceAll("-", "");
+}
+
+function renderComments() {
+  const t = translations[language];
+  const list = $("comments-list");
+  const byParent = new Map();
+  for (const comment of commentsCache) {
+    const key = comment.parent_id || "";
+    if (!byParent.has(key)) byParent.set(key, []);
+    byParent.get(key).push(comment);
+  }
+  const maxIndent = Math.max(0, Math.floor(list.clientWidth / 2));
+  const renderBranch = (parentId, container, depth, ancestors = new Set()) => {
+    for (const comment of byParent.get(parentId) || []) {
+      if (ancestors.has(comment.id)) continue;
+      const thread = document.createElement("article");
+      thread.className = "comment-thread";
+      thread.style.marginLeft = `${Math.min(depth * 22, maxIndent)}px`;
+      const card = document.createElement("div");
+      card.className = "comment-card";
+      const meta = document.createElement("div");
+      meta.className = "comment-meta";
+      const nickname = document.createElement("strong");
+      nickname.textContent = comment.nickname;
+      const eternal = document.createElement("time");
+      eternal.textContent = `${comment.eternity_date}`;
+      const utc = document.createElement("time");
+      utc.textContent = `${comment.utc_date} UTC`;
+      meta.append(nickname, eternal, utc);
+      card.append(meta);
+      if (comment.parent_id) {
+        const target = commentsCache.find((item) => item.id === comment.parent_id);
+        const label = document.createElement("p");
+        label.className = "comment-target";
+        label.textContent = `${t.replyTo} ${target?.nickname || "[deleted]"}`;
+        card.append(label);
+      }
+      const body = document.createElement("p");
+      body.className = "comment-body";
+      body.textContent = comment.message;
+      const votes = document.createElement("span");
+      votes.className = "comment-votes";
+      const currentVote = (() => {
+        try { return localStorage.getItem(`eternity-vote:${comment.id}`); } catch { return null; }
+      })();
+      for (const [direction, mark, count] of [[1, "+", comment.upvotes], [-1, "−", comment.downvotes]]) {
+        const vote = document.createElement("button");
+        vote.type = "button";
+        vote.className = "comment-vote";
+        vote.textContent = mark;
+        vote.setAttribute("aria-label", `${direction === 1 ? t.voteFor : t.voteAgainst}: ${count}`);
+        vote.setAttribute("aria-pressed", currentVote === String(direction) ? "true" : "false");
+        vote.addEventListener("click", async () => {
+          const response = await fetch("/api/comments/vote", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ comment_id: comment.id, voter_key: voterKey, direction }),
+          });
+          if (!response.ok) return;
+          try { localStorage.setItem(`eternity-vote:${comment.id}`, String(direction)); } catch { /* Vote still applies on the server. */ }
+          await updateComments();
+        });
+        votes.append(vote);
+      }
+      const score = document.createElement("span");
+      score.className = "comment-vote-count";
+      score.textContent = String((Number(comment.upvotes) || 0) - (Number(comment.downvotes) || 0));
+      score.setAttribute("aria-label", t.rating);
+      votes.append(score);
+      const reply = document.createElement("button");
+      reply.type = "button";
+      reply.className = "comment-reply";
+      reply.textContent = t.reply;
+      reply.addEventListener("click", () => {
+        document.querySelectorAll(".inline-reply-form").forEach((form) => form.remove());
+        const form = document.createElement("form"); form.className = "inline-reply-form";
+        const label = document.createElement("label"); label.textContent = `${t.replyTo} ${comment.nickname}`;
+        const textarea = document.createElement("textarea"); textarea.maxLength = 4000; textarea.required = true; textarea.rows = 2;
+        const submit = document.createElement("button"); submit.type = "submit"; submit.textContent = t.sendReply;
+        form.append(label, textarea, submit);
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault(); submit.disabled = true;
+          const response = await fetch("/api/comments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_id: comment.id, message: textarea.value }) });
+          if (response.ok) await updateComments();
+          else { submit.disabled = false; textarea.setCustomValidity(t.replyFailed); textarea.reportValidity(); }
+        });
+        thread.append(form); textarea.focus();
+      });
+      card.append(body, votes, reply);
+      thread.append(card);
+      container.append(thread);
+      const next = new Set(ancestors);
+      next.add(comment.id);
+      renderBranch(comment.id, container, depth + 1, next);
+    }
+  };
+  list.replaceChildren();
+  renderBranch("", list, 0);
+  if (!commentsCache.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = t.noComments;
+    list.append(empty);
+  }
+}
+
+async function updateComments() {
+  try {
+    const response = await fetch("/api/comments", { cache: "no-store" });
+    if (!response.ok) throw new Error("comments unavailable");
+    commentsCache = await response.json();
+    renderComments();
+  } catch {
+    $("comments-list").textContent = translations[language].loadCommentsFailed;
+  }
+}
+
+function renderAccount() {
+  const t = translations[language];
+  const bar = $("account-bar");
+  bar.replaceChildren();
+  if (account) {
+    const name = document.createElement("strong"); name.textContent = account;
+    const menu = document.createElement("details"); menu.className = "account-menu";
+    const summary = document.createElement("summary"); summary.textContent = t.accountMenu;
+    const logout = document.createElement("button"); logout.type = "button"; logout.textContent = t.logout;
+    logout.addEventListener("click", async () => { await fetch("/api/account/logout", { method: "POST" }); account = null; renderAccount(); });
+    const changePassword = document.createElement("button"); changePassword.type = "button"; changePassword.textContent = t.changePassword;
+    changePassword.addEventListener("click", () => {
+      accountMode = "password";
+      $("account-dialog-title").textContent = t.changePasswordTitle;
+      $("account-submit").textContent = t.changePassword;
+      $("account-nickname").hidden = true; $("account-nickname").required = false;
+      $("account-nickname-row").hidden = true;
+      $("account-password-label").textContent = t.currentPassword;
+      $("account-password").value = ""; $("account-password").autocomplete = "current-password";
+      $("new-password-row").hidden = false; $("new-password").value = "";
+      $("account-status").textContent = ""; $("account-dialog").showModal();
+    });
+    const remove = document.createElement("button"); remove.type = "button"; remove.textContent = `${t.deleteAccount} «${account}»`;
+    remove.addEventListener("click", async () => {
+      if (!confirm(t.deleteConfirm(account))) return;
+      accountMode = "delete";
+      $("account-dialog-title").textContent = t.deleteTitle;
+      $("account-submit").textContent = t.confirmDelete;
+      $("account-nickname").hidden = true;
+      $("account-nickname").required = false;
+      $("account-nickname-row").hidden = false;
+      $("account-fixed-nickname").textContent = account;
+      $("account-fixed-nickname").hidden = false;
+      $("account-password").value = "";
+      $("account-password").autocomplete = "current-password";
+      $("account-password-label").textContent = t.password;
+      $("new-password-row").hidden = true;
+      $("account-status").textContent = t.deletePrompt;
+      $("account-dialog").showModal();
+    });
+    menu.append(summary, changePassword, logout, remove); bar.append(name, menu);
+  } else {
+    for (const [mode, text] of [["login", t.login], ["register", t.register]]) {
+      const button = document.createElement("button"); button.type = "button"; button.textContent = text;
+      button.addEventListener("click", () => {
+        accountMode = mode; $("account-dialog-title").textContent = text; $("account-submit").textContent = text;
+        $("account-nickname").hidden = false;
+        $("account-nickname").required = true;
+        $("account-nickname-row").hidden = false;
+        $("account-fixed-nickname").hidden = true;
+        $("account-password-label").textContent = t.password;
+        $("new-password-row").hidden = true;
+        $("account-password").autocomplete = mode === "login" ? "current-password" : "new-password";
+      $("account-status").textContent = ""; $("account-dialog").showModal();
+      });
+      bar.append(button);
+    }
+    const hint = document.createElement("span"); hint.textContent = t.anonymousHint; bar.append(hint);
+  }
+}
+
+async function updateAccount() {
+  try { const response = await fetch("/api/account", { cache: "no-store" }); account = (await response.json()).nickname; }
+  catch { account = null; }
+  renderAccount();
+}
+
+$("account-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const url = accountMode === "delete" ? "/api/account/delete" : `/api/account/${accountMode}`;
+  const payload = accountMode === "delete" ? { password: $("account-password").value }
+    : accountMode === "password" ? { current_password: $("account-password").value, new_password: $("new-password").value }
+      : { nickname: $("account-nickname").value, password: $("account-password").value };
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  if (response.ok) { $("account-dialog").close(); $("account-password").value = ""; $("new-password").value = ""; $("account-nickname").hidden = false; $("account-nickname").required = true; $("account-nickname-row").hidden = false; $("account-fixed-nickname").hidden = true; $("new-password-row").hidden = true; $("account-password-label").textContent = translations[language].password; await updateAccount(); }
+  else if (accountMode === "delete") $("account-status").textContent = translations[language].wrongDeletePassword;
+  else if (accountMode === "password") $("account-status").textContent = response.status === 403 ? translations[language].wrongCurrentPassword : translations[language].passwordTooShort;
+  else $("account-status").textContent = accountMode === "register" ? translations[language].accountUnavailable : translations[language].wrongLogin;
+});
+$("account-dialog").querySelector(".account-dialog-close").addEventListener("click", () => $("account-dialog").close());
+updateAccount();
+
+$("comment-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("comment-form").querySelector('[type="submit"]');
+  const status = $("comment-status");
+  button.disabled = true;
+  try {
+    const payload = {
+      parent_id: null,
+      message: $("comment-message").value,
+    };
+    const response = await fetch("/api/comments", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error("comment rejected");
+    $("comment-message").value = "";
+    status.textContent = translations[language].published;
+    await updateComments();
+  } catch {
+    status.textContent = translations[language].publishFailed;
+  } finally { button.disabled = false; }
+});
 
 function applyLanguage() {
   const t = translations[language];
+  const safetyText = translations[safetyLanguage];
   document.documentElement.lang = language;
+  document.title = t.title;
   const setText = (id, value) => { $(id).textContent = value; };
+  $("language-select").options[0].textContent = language === "ru" ? "Русский" : "Russian";
+  $("safety-title").textContent = safetyText.safetyTitle;
+  $("safety-warning").textContent = safetyText.safetyWarning;
+  $("safety-slow").textContent = safetyText.safetySlow;
+  $("safety-fast").textContent = safetyText.safetyFast;
+  $("counter-mode").setAttribute("aria-label", t.counterAria);
+  $("account-dialog").querySelector(".account-dialog-close").setAttribute("aria-label", t.close);
+  $("account-nickname-row").querySelector("label").textContent = t.nickname;
+  $("new-password-row").querySelector("label").textContent = t.newPassword;
+  if (accountMode === "login" || accountMode === "register") {
+    $("account-dialog-title").textContent = t[accountMode];
+    $("account-submit").textContent = t[accountMode];
+    $("account-password-label").textContent = t.password;
+  }
+  if (accountMode === "password") {
+    $("account-dialog-title").textContent = t.changePasswordTitle;
+    $("account-submit").textContent = t.changePassword;
+    $("account-password-label").textContent = t.currentPassword;
+  } else if (accountMode === "delete") {
+    $("account-dialog-title").textContent = t.deleteTitle;
+    $("account-submit").textContent = t.confirmDelete;
+    $("account-password-label").textContent = t.password;
+  }
+  $("comment-status").setAttribute("aria-label", t.comment);
   $("language-select").value = language;
   $("language-select").setAttribute("aria-label", t.language);
   setText("about-open", t.about);
@@ -105,6 +370,9 @@ function applyLanguage() {
   setText("repository-link", t.backend);
   $("source-unavailable").title = t.sourceUnavailable;
   document.querySelector(".topbar nav").setAttribute("aria-label", t.source);
+  $("counter-mode").textContent = counterMode === "slow" ? t.slowCounter : t.fastCounter;
+  $("counter-mode").setAttribute("aria-pressed", String(counterMode === "fast"));
+  $("counter-mode").setAttribute("aria-label", t.counterAria);
   document.querySelector(".calendar-heading span").textContent = t.eternalTime;
   $("calendar").setAttribute("aria-label", t.calendarAria);
   $("calendar-title").textContent = t.calendar;
@@ -114,6 +382,10 @@ function applyLanguage() {
   const refs = document.querySelectorAll(".reference .label");
   [t.utc, t.unix, t.uptime].forEach((value, i) => { refs[i].textContent = value; });
   $("events-title").textContent = t.future;
+  $("comments-title").textContent = t.comments;
+  $("comment-form").querySelector('label[for="comment-message"]').textContent = t.comment;
+  $("comment-form").querySelector(".comment-warning").textContent = t.commentWarning;
+  $("comment-form").querySelector('[type="submit"]').textContent = t.postComment;
   $("events-list").setAttribute("aria-label", t.eventsAria);
   $("about-title").textContent = t.about;
   const paragraphs = $("about-dialog").querySelectorAll("p");
@@ -134,23 +406,34 @@ function applyLanguage() {
     updateEvents();
   }
   if (state) render();
+  renderComments();
+  renderAccount();
 }
 
 $("language-select").addEventListener("change", (event) => {
   language = event.target.value;
   try { localStorage.setItem("eternity-language", language); } catch { /* Keep selection in memory. */ }
   applyLanguage();
+  if (!counterMode) {
+    $("safety-title").textContent = translations[language].safetyTitle;
+    $("safety-warning").textContent = translations[language].safetyWarning;
+    $("safety-slow").textContent = translations[language].safetySlow;
+    $("safety-fast").textContent = translations[language].safetyFast;
+  }
 });
 
 function render() {
-  if (!state) return;
-  const age = performance.now() - receivedAt;
+  if (!state || document.body.classList.contains("safety-pending")) return;
+  const now = performance.now();
+  if (counterMode === "slow" && now - lastVisualFrame < 1000) return;
+  lastVisualFrame = now;
+  const age = now - receivedAt;
   const expired = age >= MAX_EXTRAPOLATION_MS;
   if (uptimeSeconds !== null) {
     const uptime = connected
       ? uptimeAt(uptimeSeconds, performance.now() - uptimeReceivedAt)
       : frozenUptime;
-    $("uptime").textContent = formatUptime(uptime);
+    $("uptime").textContent = formatUptime(uptime, language);
   }
   const result = synchronizer.value(performance.now());
   result.calendar.forEach((value, i) => {
@@ -308,7 +591,7 @@ async function updateEvents() {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "event-button";
-      button.textContent = String(event.title ?? "Без названия");
+      button.textContent = String(event.title ?? translations[language].noTitle);
       button.addEventListener("click", () => openEvent(event, button));
       title.append(button);
       const description = document.createElement("p");
@@ -370,6 +653,7 @@ async function poll(callback, delay) {
 }
 poll(updateState, 1000);
 poll(updateEvents, 30000);
+poll(updateComments, 30000);
 updateConfig();
 function animate() {
   render();
@@ -377,3 +661,35 @@ function animate() {
 }
 requestAnimationFrame(animate);
 applyLanguage();
+
+function saveCounterMode(mode) {
+  counterMode = mode;
+  document.cookie = `eternity-counter=${mode}; Max-Age=${COOKIE_MAX_AGE}; Path=/; SameSite=Lax${location.protocol === "https:" ? "; Secure" : ""}`;
+  document.documentElement.classList.add("safety-accepted");
+  lastVisualFrame = 0;
+  $("counter-mode").textContent = mode === "slow" ? translations[language].slowCounter : translations[language].fastCounter;
+  $("counter-mode").setAttribute("aria-pressed", String(mode === "fast"));
+}
+
+$("counter-mode").addEventListener("click", () => {
+  saveCounterMode(counterMode === "fast" ? "slow" : "fast");
+});
+
+  if (!counterMode) {
+  document.body.classList.add("safety-pending");
+  $("safety-dialog").showModal();
+  $("safety-dialog").addEventListener("cancel", (event) => event.preventDefault());
+  $("safety-slow").focus();
+  $("safety-slow").addEventListener("click", () => {
+    saveCounterMode("slow");
+    document.body.classList.remove("safety-pending");
+    $("safety-dialog").close();
+  });
+  $("safety-fast").addEventListener("click", () => {
+    saveCounterMode("fast");
+    document.body.classList.remove("safety-pending");
+    $("safety-dialog").close();
+  });
+} else {
+  saveCounterMode(counterMode);
+}

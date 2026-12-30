@@ -1,6 +1,7 @@
 /target
 /eternity_state.tmp
 /eternity_events.sqlite3*
+/eternity_comments.sqlite3*
 /web/dist/
 *.min.css
 *.min.js

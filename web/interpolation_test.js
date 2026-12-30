@@ -23,6 +23,8 @@ function state(overrides = {}) {
 }
 Deno.test("uptime formats large decimal values and time units", () => {
   equal(formatUptime(90061n), "1 дн. 1 ч. 1 мин. 1 сек.");
+  equal(formatUptime(90061n, "en"), "1 d 1 h 1 min 1 sec");
+  equal(formatUptime(0n, "en"), "0 d 0 h 0 min 0 sec");
   equal(
     formatUptime(86400n * 1000000000000000n),
     "1 000 000 000 000 000 дн. 0 ч. 0 мин. 0 сек.",

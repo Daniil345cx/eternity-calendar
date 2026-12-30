@@ -1,12 +1,15 @@
 export const RADIX = (1n << 128n) - 1n;
 export const MAX_EXTRAPOLATION_MS = 600000;
 
-export function formatUptime(seconds) {
+export function formatUptime(seconds, language = "ru") {
   const days = seconds / 86400n;
   const hours = seconds / 3600n % 24n;
   const minutes = seconds / 60n % 60n;
   const remainder = seconds % 60n;
   const format = (value) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  if (language === "en") {
+    return `${format(days)} d ${hours} h ${minutes} min ${remainder} sec`;
+  }
   return `${format(days)} дн. ${hours} ч. ${minutes} мин. ${remainder} сек.`;
 }
 

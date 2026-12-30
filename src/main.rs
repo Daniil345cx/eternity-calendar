@@ -1,59 +1,33 @@
 use fs2::FileExt;
-use serde::Serialize;
-use std::cmp::Ordering;
+use pbkdf2::pbkdf2_hmac;
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tiny_http::{Header, Response, Server, StatusCode};
+
+mod collatz;
+use collatz::{
+    ArithmeticError, BigUint, CYCLE_DETECTION_AFTER, MAX_LIMBS, SIEVE_SIZE, SieveCursor,
+    collatz_converges, process_batch,
+};
+#[cfg(test)]
+use collatz::{
+    POW3, SIEVE_BITS, SIEVE_CACHE_HEADER_SIZE, advance_calendar, generate_sieve_candidates,
+    load_sieve_cache, save_sieve_cache_atomic, sieve_candidates, sieve_precomputation, step,
+};
 
 const STATE_FILE: &str = "eternity_state.bin";
 const TEMP_FILE: &str = "eternity_state.tmp";
 const STATE_MARKER: [u8; 16] = [0xff; 16];
 const STATE_VERSION: u8 = 1;
-const CYCLE_DETECTION_AFTER: u64 = 10_000_000_000;
-const MAX_LIMBS: usize = 32;
-const SIEVE_BITS: usize = 32;
-const SIEVE_SIZE: usize = 1 << SIEVE_BITS;
-const SIEVE_CACHE_FILE: &str = "sieve_cache.bin";
-const SIEVE_CACHE_TEMP_FILE: &str = "sieve_cache.tmp";
-const SIEVE_CACHE_LOCK_FILE: &str = "sieve_cache.lock";
-const SIEVE_CACHE_MAGIC: [u8; 8] = *b"ETRSIEVE";
-const SIEVE_CACHE_VERSION: u32 = 1;
-const SIEVE_CACHE_HEADER_SIZE: u64 = 24;
-static SIEVE_CANDIDATES: OnceLock<Box<[u32]>> = OnceLock::new();
-
-struct SieveCursor {
-    index: usize,
-}
-
-impl SieveCursor {
-    fn new(residue: usize) -> Self {
-        let candidates = sieve_candidates();
-        let index = candidates.partition_point(|&candidate| (candidate as usize) < residue);
-        Self {
-            index: if index == candidates.len() { 0 } else { index },
-        }
-    }
-
-    fn distance(&self, residue: usize) -> usize {
-        let candidate = sieve_candidates()[self.index] as usize;
-        if candidate >= residue {
-            candidate - residue
-        } else {
-            SIEVE_SIZE - residue + candidate
-        }
-    }
-
-    fn advance(&mut self) {
-        self.index += 1;
-        if self.index == sieve_candidates().len() {
-            self.index = 0;
-        }
-    }
-}
+static COMMENT_ID: AtomicU64 = AtomicU64::new(0);
 
 struct Uptime {
     previous_nanos: u128,
@@ -68,22 +42,45 @@ impl Uptime {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct BigUint {
-    limbs: [u64; MAX_LIMBS],
-    len: usize,
-}
-
 type SavedState = ([u128; 8], u128, BigUint, u128);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArithmeticError {
-    Overflow,
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_helpers_reject_wrong_credentials_and_foreign_origin() {
+        let salt = [7u8; 16];
+        let expected = password_hash("correct horse", &salt);
+        assert!(password_matches("correct horse", &salt, &expected));
+        assert!(!password_matches("wrong horse", &salt, &expected));
+
+        let host = Header::from_bytes("Host", "calendar.test").unwrap();
+        let same_origin = Header::from_bytes("Origin", "https://calendar.test").unwrap();
+        let foreign_origin = Header::from_bytes("Origin", "https://attacker.test").unwrap();
+        assert!(origin_matches_host(&[host.clone(), same_origin]));
+        assert!(!origin_matches_host(&[host.clone(), foreign_origin]));
+        assert!(!origin_matches_host(&[host]));
+    }
+
+    #[test]
+    fn guest_comment_limit_is_reserved_before_insert() {
+        let db = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE guest_comments (ip TEXT NOT NULL, created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+        for n in 0..10 {
+            assert!(reserve_guest_comment(&db, "192.0.2.1", 1000 + n));
+        }
+        assert!(!reserve_guest_comment(&db, "192.0.2.1", 1010));
+        assert!(reserve_guest_comment(&db, "192.0.2.2", 1010));
+        assert!(reserve_guest_comment(&db, "192.0.2.1", 4601));
+    }
 
     #[test]
     fn big_integer_arithmetic_and_decimal() {
@@ -114,6 +111,33 @@ mod tests {
                 classic.div_by_2();
             }
             assert_eq!(fused, classic, "{value}");
+        }
+    }
+
+    #[test]
+    fn sieve_jump_matches_32_classic_steps() {
+        const TEST_BITS: usize = 32;
+        let candidates = sieve_candidates();
+        for index in (0..candidates.len()).step_by(4093) {
+            let residue = candidates.residues[index] as usize;
+            let (odd_steps, value) = candidates.precomputed(index);
+            let multiplier = POW3[odd_steps as usize];
+            for quotient in [0u128, 1, 7, u64::MAX as u128] {
+                let start = BigUint::from_u128((quotient << TEST_BITS) | residue as u128);
+                let mut jumped = BigUint::from_limbs(start.as_slice());
+                jumped.shr(TEST_BITS as u32);
+                jumped.mul_add_small(multiplier, value).unwrap();
+                let mut classic = BigUint::from_limbs(start.as_slice());
+                for _ in 0..TEST_BITS {
+                    if classic.is_even() {
+                        classic.div_by_2();
+                    } else {
+                        classic.mul_3_add_1().unwrap();
+                        classic.div_by_2();
+                    }
+                }
+                assert_eq!(jumped, classic, "residue={residue}, quotient={quotient}");
+            }
         }
     }
 
@@ -174,6 +198,7 @@ mod tests {
             assert!(
                 collatz_converges(
                     &BigUint::from_u128(n),
+                    sieve_precomputation((n as usize) & (SIEVE_SIZE - 1)),
                     &mut checkpoint,
                     &mut hare,
                     CYCLE_DETECTION_AFTER
@@ -198,17 +223,31 @@ mod tests {
                 let mut hare = BigUint::from_u128(1);
                 let mut sieve = SieveCursor::new((start as usize) & (SIEVE_SIZE - 1));
                 for _ in 0..20 {
-                    let (count, tick) =
-                        process_batch(&mut cal, &mut iter, &mut current, &mut sieve, |n| {
-                            collatz_converges(n, &mut checkpoint, &mut hare, CYCLE_DETECTION_AFTER)
-                        })
-                        .unwrap()
-                        .unwrap();
+                    let (count, tick) = process_batch(
+                        &mut cal,
+                        &mut iter,
+                        &mut current,
+                        &mut sieve,
+                        |n, precalc| {
+                            collatz_converges(
+                                n,
+                                precalc,
+                                &mut checkpoint,
+                                &mut hare,
+                                CYCLE_DETECTION_AFTER,
+                            )
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
                     let mut ref_tick = false;
                     for _ in 0..count {
                         assert!(
                             collatz_converges(
                                 &reference,
+                                sieve_precomputation(
+                                    (reference.limbs[0] as usize) & (SIEVE_SIZE - 1)
+                                ),
                                 &mut checkpoint,
                                 &mut hare,
                                 CYCLE_DETECTION_AFTER,
@@ -250,13 +289,15 @@ mod tests {
                     value = (3 * value).div_ceil(2);
                     odd_steps += 1;
                 }
-                if value < residue as u128 && 3u128.pow(odd_steps) < (1u128 << (step_index + 1)) {
+                if value < residue as u128
+                    && (POW3[odd_steps as usize] as u128) < (1u128 << (step_index + 1))
+                {
                     covered = true;
                     break;
                 }
             }
             assert_eq!(
-                candidates.binary_search(&(residue as u32)).is_ok(),
+                candidates.residues.binary_search(&(residue as u32)).is_ok(),
                 !covered,
                 "residue={residue}"
             );
@@ -274,14 +315,16 @@ mod tests {
         );
         let path = std::env::temp_dir().join(format!("{unique}.bin"));
         let temp_path = std::env::temp_dir().join(format!("{unique}.tmp"));
-        let candidates = generate_sieve_candidates(8).into_boxed_slice();
+        let candidates = generate_sieve_candidates(8);
 
         save_sieve_cache_atomic(&path, &temp_path, 8, &candidates).unwrap();
-        assert_eq!(
-            load_sieve_cache(&path, 8).as_deref(),
-            Some(candidates.as_ref())
-        );
+        assert_eq!(load_sieve_cache(&path, 8).as_ref(), Some(&candidates));
         assert!(load_sieve_cache(&path, 7).is_none());
+
+        let mut bad_precomputation = fs::read(&path).unwrap();
+        bad_precomputation[SIEVE_CACHE_HEADER_SIZE as usize + 4] ^= 1;
+        fs::write(&path, bad_precomputation).unwrap();
+        assert!(load_sieve_cache(&path, 8).is_none());
 
         fs::write(&path, b"ETRSIEVE\x01").unwrap();
         assert!(load_sieve_cache(&path, 8).is_none());
@@ -294,11 +337,11 @@ mod tests {
     fn candidate_cursor_matches_candidate_distances() {
         let candidates = sieve_candidates();
         for index in 0..candidates.len() {
-            let residue = candidates[index] as usize;
-            let mut cursor = SieveCursor { index };
+            let residue = candidates.residues[index] as usize;
+            let mut cursor = SieveCursor { candidates, index };
             assert_eq!(cursor.distance(residue), 0);
             cursor.advance();
-            let next_residue = candidates[cursor.index] as usize;
+            let next_residue = candidates.residues[cursor.index] as usize;
             let expected = (next_residue + SIEVE_SIZE - residue) & (SIEVE_SIZE - 1);
             assert_eq!(cursor.distance(next_residue), 0);
             assert_eq!(expected > 0, candidates.len() > 1);
@@ -321,16 +364,17 @@ mod tests {
             let mut loaded_sieve = SieveCursor::new(start as usize & (SIEVE_SIZE - 1));
             assert_eq!(uptime, 123);
             for _ in 0..8 {
-                let result = process_batch(&mut cal, &mut iter, &mut current, &mut sieve, |n| {
-                    Ok(n.limbs[0] != 7)
-                })
-                .unwrap();
+                let result =
+                    process_batch(&mut cal, &mut iter, &mut current, &mut sieve, |n, _| {
+                        Ok(n.limbs[0] != 7)
+                    })
+                    .unwrap();
                 let loaded_result = process_batch(
                     &mut loaded_cal,
                     &mut loaded_iter,
                     &mut loaded_current,
                     &mut loaded_sieve,
-                    |n| Ok(n.limbs[0] != 7),
+                    |n, _| Ok(n.limbs[0] != 7),
                 )
                 .unwrap();
                 assert_eq!(result, loaded_result);
@@ -354,7 +398,9 @@ mod tests {
         let mut current = BigUint::from_limbs(&[u64::MAX; MAX_LIMBS]);
         let mut sieve = SieveCursor::new(current.limbs[0] as usize & (SIEVE_SIZE - 1));
         let before = BigUint::from_limbs(current.as_slice());
-        let result = process_batch(&mut cal, &mut iter, &mut current, &mut sieve, |_| Ok(true));
+        let result = process_batch(&mut cal, &mut iter, &mut current, &mut sieve, |_, _| {
+            Ok(true)
+        });
         assert_eq!(result, Err(ArithmeticError::Overflow));
         assert_eq!(current, before);
         assert_eq!(iter, 7);
@@ -390,7 +436,11 @@ mod tests {
             previous_nanos: 9007199254740993000000000,
             started: Instant::now(),
         };
-        let (status, _, body) = response("/api/state", &shared, &conn, &uptime);
+        let comments = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        comments.lock().unwrap().execute_batch("CREATE TABLE comments (id TEXT PRIMARY KEY, parent_id TEXT, nickname TEXT NOT NULL, message TEXT NOT NULL, eternity_date TEXT NOT NULL, utc_date TEXT NOT NULL, owner_account_id INTEGER); CREATE TABLE comment_votes (comment_id TEXT NOT NULL, voter_key TEXT NOT NULL, direction INTEGER NOT NULL, PRIMARY KEY(comment_id, voter_key)); CREATE TABLE accounts (id INTEGER PRIMARY KEY, nickname TEXT NOT NULL, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE account_sessions (token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL, expires_at INTEGER NOT NULL); CREATE TABLE guest_comments (ip TEXT NOT NULL, created_at INTEGER NOT NULL);").unwrap();
+        let (status, _, body) = response("/api/state", &shared, &conn, &comments, &uptime);
         assert_eq!(status, 200);
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["current_number"], "1");
@@ -398,10 +448,13 @@ mod tests {
         assert_eq!(value["calendar"].as_array().unwrap().len(), 8);
         assert!(value["unix_seconds"].is_number());
         assert!(value["utc"].as_str().unwrap().ends_with('Z'));
-        let (_, _, body) = response("/api/events", &shared, &conn, &uptime);
+        let (_, _, body) = response("/api/events", &shared, &conn, &comments, &uptime);
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value[0]["title"], "title");
-        assert_eq!(response("/api/unknown", &shared, &conn, &uptime).0, 404);
+        assert_eq!(
+            response("/api/unknown", &shared, &conn, &comments, &uptime).0,
+            404
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -438,481 +491,6 @@ mod tests {
         assert!(read_state(&bytes[..bytes.len() - 1], (bytes.len() - 1) as u64).is_err());
         fs::remove_file(path).unwrap();
     }
-}
-
-impl Ord for BigUint {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.len.cmp(&other.len).then_with(|| {
-            self.as_slice()
-                .iter()
-                .rev()
-                .cmp(other.as_slice().iter().rev())
-        })
-    }
-}
-
-impl PartialOrd for BigUint {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl BigUint {
-    fn from_limbs(values: &[u64]) -> Self {
-        assert!(!values.is_empty() && values.len() <= MAX_LIMBS);
-        let mut limbs = [0; MAX_LIMBS];
-        limbs[..values.len()].copy_from_slice(values);
-        Self {
-            limbs,
-            len: values.len(),
-        }
-    }
-
-    fn as_slice(&self) -> &[u64] {
-        &self.limbs[..self.len]
-    }
-
-    fn copy_from(&mut self, other: &Self) {
-        self.limbs[..other.len].copy_from_slice(other.as_slice());
-        self.len = other.len;
-    }
-
-    fn from_u128(val: u128) -> Self {
-        let high = (val >> 64) as u64;
-        if high == 0 {
-            Self::from_limbs(&[val as u64])
-        } else {
-            Self::from_limbs(&[val as u64, high])
-        }
-    }
-
-    #[inline(always)]
-    fn is_one(&self) -> bool {
-        self.len == 1 && self.limbs[0] == 1
-    }
-
-    #[inline(always)]
-    fn is_known_cycle(&self) -> bool {
-        self.len == 1 && matches!(self.limbs[0], 1 | 2 | 4)
-    }
-
-    #[inline(always)]
-    fn is_even(&self) -> bool {
-        self.limbs[0] & 1 == 0
-    }
-
-    fn trailing_zeros(&self) -> u32 {
-        let mut zeros = 0;
-        for &limb in self.as_slice() {
-            if limb == 0 {
-                zeros += 64;
-            } else {
-                return zeros + limb.trailing_zeros();
-            }
-        }
-        zeros
-    }
-
-    #[cfg(test)]
-    fn increment(&mut self) {
-        for limb in &mut self.limbs[..self.len] {
-            let (next, overflow) = limb.overflowing_add(1);
-            *limb = next;
-            if !overflow {
-                return;
-            }
-        }
-        if self.len < MAX_LIMBS {
-            self.limbs[self.len] = 1;
-            self.len += 1;
-        }
-    }
-
-    fn add_small(&mut self, value: u128) -> Result<(), ArithmeticError> {
-        if self.len == MAX_LIMBS {
-            let mut add = value;
-            for &limb in self.as_slice() {
-                let (_, carry) = limb.overflowing_add(add as u64);
-                add = (add >> 64) + u64::from(carry) as u128;
-            }
-            if add != 0 {
-                return Err(ArithmeticError::Overflow);
-            }
-        }
-        let mut add = value;
-        for limb in &mut self.limbs[..self.len] {
-            if add == 0 {
-                return Ok(());
-            }
-            let (next, carry) = limb.overflowing_add(add as u64);
-            *limb = next;
-            add = (add >> 64) + u64::from(carry) as u128;
-        }
-        while add != 0 && self.len < MAX_LIMBS {
-            self.limbs[self.len] = add as u64;
-            self.len += 1;
-            add >>= 64;
-        }
-        debug_assert_eq!(add, 0);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn div_by_2(&mut self) {
-        let mut carry = 0u64;
-        for limb in self.limbs[..self.len].iter_mut().rev() {
-            let next_carry = *limb & 1;
-            *limb = (*limb >> 1) | (carry << 63);
-            carry = next_carry;
-        }
-        while self.len > 1 && self.limbs[self.len - 1] == 0 {
-            self.len -= 1;
-        }
-    }
-
-    fn shr(&mut self, bits: u32) {
-        let words = (bits / 64) as usize;
-        let shift = bits % 64;
-        if words > 0 {
-            self.limbs.copy_within(words..self.len, 0);
-            self.len -= words;
-        }
-        if shift > 0 {
-            let mut carry = 0u64;
-            for limb in self.limbs[..self.len].iter_mut().rev() {
-                let next_carry = *limb << (64 - shift);
-                *limb = (*limb >> shift) | carry;
-                carry = next_carry;
-            }
-        }
-        while self.len > 1 && self.limbs[self.len - 1] == 0 {
-            self.len -= 1;
-        }
-    }
-
-    fn mul_3_add_1(&mut self) -> Result<(), ArithmeticError> {
-        let mut carry = 1u128;
-        for limb in &mut self.limbs[..self.len] {
-            let value = *limb as u128 * 3 + carry;
-            *limb = value as u64;
-            carry = value >> 64;
-        }
-        if carry > 0 {
-            if self.len == MAX_LIMBS {
-                return Err(ArithmeticError::Overflow);
-            }
-            self.limbs[self.len] = carry as u64;
-            self.len += 1;
-        }
-        Ok(())
-    }
-
-    fn display(&self) -> String {
-        let mut words = self.as_slice().to_vec();
-        let mut digits = Vec::new();
-        while words.iter().any(|&word| word != 0) {
-            let mut remainder = 0u128;
-            for word in words.iter_mut().rev() {
-                let value = (remainder << 64) | *word as u128;
-                *word = (value / 10) as u64;
-                remainder = value % 10;
-            }
-            digits.push(b'0' + remainder as u8);
-        }
-        if digits.is_empty() {
-            digits.push(b'0');
-        }
-        digits.reverse();
-        String::from_utf8(digits).unwrap()
-    }
-}
-
-#[inline(always)]
-fn step(n: &mut BigUint) -> Result<u32, ArithmeticError> {
-    if n.is_even() {
-        let zeros = n.trailing_zeros();
-        n.shr(zeros);
-        Ok(zeros)
-    } else {
-        n.mul_3_add_1()?;
-        let zeros = n.trailing_zeros();
-        n.shr(zeros);
-        Ok(zeros + 1)
-    }
-}
-
-fn collatz_converges(
-    start: &BigUint,
-    checkpoint: &mut BigUint,
-    hare: &mut BigUint,
-    detection_after: u64,
-) -> Result<bool, ArithmeticError> {
-    if start.is_one() || start.is_even() {
-        return Ok(true);
-    }
-
-    hare.copy_from(start);
-    let mut power = 1u64;
-    let mut cycle_length = 0u64;
-    let mut detecting = false;
-    let mut classical_steps = 0u64;
-
-    loop {
-        let consumed_steps = step(hare).map_err(|_| ArithmeticError::Overflow)? as u64;
-        classical_steps = classical_steps.saturating_add(consumed_steps.max(1));
-        if hare.is_one() || *hare < *start {
-            return Ok(true);
-        }
-
-        if classical_steps < detection_after {
-            continue;
-        }
-        if !detecting {
-            checkpoint.copy_from(hare);
-            detecting = true;
-            power = 1;
-            cycle_length = 0;
-            continue;
-        }
-        cycle_length += 1;
-        if checkpoint == hare && !checkpoint.is_known_cycle() {
-            return Ok(false);
-        }
-        if cycle_length == power {
-            checkpoint.copy_from(hare);
-            power = power.saturating_mul(2);
-            cycle_length = 0;
-        }
-    }
-}
-
-fn advance_calendar(cal: &mut [u128; 8]) {
-    for level in cal {
-        if *level < u128::MAX - 1 {
-            *level += 1;
-            break;
-        }
-        *level = 0;
-    }
-}
-
-fn sieve_candidates() -> &'static [u32] {
-    SIEVE_CANDIDATES.get_or_init(|| load_or_generate_sieve_candidates())
-}
-
-fn load_or_generate_sieve_candidates() -> Box<[u32]> {
-    let lock = match File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(SIEVE_CACHE_LOCK_FILE)
-    {
-        Ok(file) => match file.lock_exclusive() {
-            Ok(()) => Some(file),
-            Err(error) => {
-                eprintln!("Warning: cannot lock sieve cache: {error}");
-                None
-            }
-        },
-        Err(error) => {
-            eprintln!("Warning: cannot open sieve cache lock: {error}");
-            None
-        }
-    };
-
-    let cache_path = Path::new(SIEVE_CACHE_FILE);
-    if cache_path.exists() {
-        println!("[INFO] Loading sieve...");
-    } else {
-        println!("[INFO] Building sieve...");
-    }
-    if let Some(candidates) = load_sieve_cache(cache_path, SIEVE_BITS) {
-        return candidates;
-    }
-
-    if cache_path.exists() {
-        println!("[INFO] Building sieve...");
-    }
-    let candidates = generate_sieve_candidates(SIEVE_BITS).into_boxed_slice();
-    if lock.is_some() {
-        if let Err(error) = save_sieve_cache_atomic(
-            cache_path,
-            Path::new(SIEVE_CACHE_TEMP_FILE),
-            SIEVE_BITS,
-            &candidates,
-        ) {
-            eprintln!("Warning: cannot save sieve cache: {error}");
-        }
-    }
-    candidates
-}
-
-fn generate_sieve_candidates(sieve_bits: usize) -> Vec<u32> {
-    let sieve_size = 1usize << sieve_bits;
-    let mut candidates = Vec::with_capacity(sieve_size / 16);
-    for residue in (3..sieve_size).step_by(4) {
-        let mut value = residue as u128;
-        let mut odd_steps = 0u32;
-        let mut is_candidate = true;
-        for step_index in 0..sieve_bits {
-            if value & 1 == 0 {
-                value /= 2;
-            } else {
-                value = (3 * value).div_ceil(2);
-                odd_steps += 1;
-            }
-            if value < residue as u128 && 3u128.pow(odd_steps) < (1u128 << (step_index + 1)) {
-                is_candidate = false;
-                break;
-            }
-        }
-        if is_candidate {
-            candidates.push(residue as u32);
-        }
-    }
-    assert!(!candidates.is_empty());
-    candidates
-}
-
-fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<Box<[u32]>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            eprintln!(
-                "Warning: cannot read sieve cache {}: {error}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    let file_len = match file.metadata() {
-        Ok(metadata) => metadata.len(),
-        Err(error) => {
-            eprintln!(
-                "Warning: cannot inspect sieve cache {}: {error}",
-                path.display()
-            );
-            return None;
-        }
-    };
-    let mut reader = BufReader::new(file);
-    let mut header = [0u8; SIEVE_CACHE_HEADER_SIZE as usize];
-    if let Err(error) = reader.read_exact(&mut header) {
-        eprintln!("Warning: invalid sieve cache {}: {error}", path.display());
-        return None;
-    }
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    let cached_bits = u32::from_le_bytes(header[12..16].try_into().unwrap());
-    let count = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let Some(expected_len) = count
-        .checked_mul(4)
-        .and_then(|size| size.checked_add(SIEVE_CACHE_HEADER_SIZE))
-    else {
-        eprintln!(
-            "Warning: invalid sieve cache {}: element count overflows",
-            path.display()
-        );
-        return None;
-    };
-    if header[..8] != SIEVE_CACHE_MAGIC
-        || version != SIEVE_CACHE_VERSION
-        || cached_bits != sieve_bits as u32
-        || expected_len != file_len
-        || count > usize::MAX as u64
-    {
-        eprintln!(
-            "Warning: invalid sieve cache {}, rebuilding",
-            path.display()
-        );
-        return None;
-    }
-
-    let mut candidates = Vec::with_capacity(count as usize);
-    let mut chunk = [0u8; 16 * 1024];
-    let mut remaining = count;
-    while remaining > 0 {
-        let values = remaining.min((chunk.len() / 4) as u64) as usize;
-        if let Err(error) = reader.read_exact(&mut chunk[..values * 4]) {
-            eprintln!(
-                "Warning: cannot read sieve cache {}: {error}",
-                path.display()
-            );
-            return None;
-        }
-        for bytes in chunk[..values * 4].chunks_exact(4) {
-            candidates.push(u32::from_le_bytes(bytes.try_into().unwrap()));
-        }
-        remaining -= values as u64;
-    }
-    let sieve_size = 1u64 << sieve_bits;
-    if candidates.is_empty()
-        || candidates.windows(2).any(|pair| pair[0] >= pair[1])
-        || candidates
-            .iter()
-            .any(|&value| value as u64 >= sieve_size || value & 3 != 3)
-    {
-        eprintln!(
-            "Warning: invalid sieve cache {}, rebuilding",
-            path.display()
-        );
-        return None;
-    }
-    Some(candidates.into_boxed_slice())
-}
-
-fn save_sieve_cache_atomic(
-    path: &Path,
-    temp_path: &Path,
-    sieve_bits: usize,
-    candidates: &[u32],
-) -> io::Result<()> {
-    let mut file = File::create(temp_path)?;
-    file.write_all(&SIEVE_CACHE_MAGIC)?;
-    file.write_all(&SIEVE_CACHE_VERSION.to_le_bytes())?;
-    file.write_all(&(sieve_bits as u32).to_le_bytes())?;
-    file.write_all(&(candidates.len() as u64).to_le_bytes())?;
-    let mut chunk = Vec::with_capacity(16 * 1024);
-    for values in candidates.chunks(4 * 1024) {
-        chunk.clear();
-        for value in values {
-            chunk.extend_from_slice(&value.to_le_bytes());
-        }
-        file.write_all(&chunk)?;
-    }
-    file.sync_all()?;
-    fs::rename(temp_path, path)
-}
-
-// Even numbers reach n/2; 4k+1 > 1 reaches 3k+1 < 4k+1.
-// Both therefore depend only on previously processed positive numbers.
-fn process_batch(
-    cal: &mut [u128; 8],
-    iter: &mut u128,
-    current: &mut BigUint,
-    sieve: &mut SieveCursor,
-    mut check: impl FnMut(&BigUint) -> Result<bool, ArithmeticError>,
-) -> Result<Option<(u128, bool)>, ArithmeticError> {
-    let residue = (current.limbs[0] as usize) & (SIEVE_SIZE - 1);
-    let distance = sieve.distance(residue);
-    let count = if distance > 0 {
-        distance as u128
-    } else {
-        sieve.advance();
-        if residue & 3 == 3 && !check(current)? {
-            return Ok(None);
-        }
-        1
-    };
-    let count = count.min(u128::MAX - *iter);
-    current.add_small(count)?;
-    *iter += count;
-    let tick = *iter == u128::MAX;
-    if tick {
-        *iter = 0;
-        advance_calendar(cal);
-    }
-    Ok(Some((count, tick)))
 }
 
 /// Atomically saves state to a binary file.
@@ -959,7 +537,7 @@ fn write_state(
     file.write_all(&iter.to_le_bytes())?;
 
     // Save the BigUint limb count and limbs.
-    let len = current.len as u64;
+    let len = current.len() as u64;
     file.write_all(&len.to_le_bytes())?;
     for &limb in current.as_slice() {
         file.write_all(&limb.to_le_bytes())?;
@@ -1091,6 +669,243 @@ struct Event {
     display_order: i64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Comment {
+    id: String,
+    parent_id: Option<String>,
+    nickname: String,
+    message: String,
+    eternity_date: String,
+    utc_date: String,
+    upvotes: i64,
+    downvotes: i64,
+    #[serde(skip)]
+    owner_account_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct CommentInput {
+    parent_id: Option<String>,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct AccountInput {
+    nickname: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct PasswordInput {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordInput {
+    current_password: String,
+    new_password: String,
+}
+
+fn random_token() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn password_hash(password: &str, salt: &[u8]) -> String {
+    let mut hash = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, 210_000, &mut hash);
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn password_matches(password: &str, salt: &[u8], expected: &str) -> bool {
+    let actual = password_hash(password, salt);
+    actual.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+fn origin_matches_host(headers: &[tiny_http::Header]) -> bool {
+    let origin = headers
+        .iter()
+        .find(|header| header.field.equiv("Origin"))
+        .map(|header| header.value.as_str());
+    let Some(origin) = origin else { return false };
+    let Some(host) = headers
+        .iter()
+        .find(|header| header.field.equiv("Host"))
+        .map(|header| header.value.as_str())
+    else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .is_some_and(|(_, authority)| authority.trim_end_matches('/').eq_ignore_ascii_case(host))
+}
+
+fn check_account_attempt(db: &Arc<std::sync::Mutex<rusqlite::Connection>>, ip: &str) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    let _ = conn.execute(
+        "DELETE FROM account_attempts WHERE attempted_at <= ?1",
+        [now - 3600],
+    );
+    let count = conn
+        .query_row(
+            "SELECT COUNT(*) FROM account_attempts WHERE ip = ?1 AND attempted_at > ?2",
+            rusqlite::params![ip, now - 3600],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(100);
+    if count >= 20 {
+        return false;
+    }
+    conn.execute(
+        "INSERT INTO account_attempts (ip, attempted_at) VALUES (?1, ?2)",
+        rusqlite::params![ip, now],
+    )
+    .is_ok()
+}
+
+fn reserve_guest_comment(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    ip: &str,
+    now: i64,
+) -> bool {
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    if conn
+        .execute(
+            "DELETE FROM guest_comments WHERE created_at <= ?1",
+            [now - 3600],
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let count = conn
+        .query_row(
+            "SELECT COUNT(*) FROM guest_comments WHERE ip = ?1 AND created_at > ?2",
+            rusqlite::params![ip, now - 3600],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(10);
+    if count >= 10 {
+        return false;
+    }
+    conn.execute(
+        "INSERT INTO guest_comments (ip, created_at) VALUES (?1, ?2)",
+        rusqlite::params![ip, now],
+    )
+    .is_ok()
+}
+
+fn cookie_value(headers: &[tiny_http::Header], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|header| header.field.equiv("Cookie"))?
+        .value
+        .as_str()
+        .split(';')
+        .filter_map(|part| part.trim().split_once('='))
+        .find_map(|(key, value)| (key == name).then(|| value.to_string()))
+}
+
+fn session_account(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    headers: &[tiny_http::Header],
+) -> rusqlite::Result<Option<(i64, String)>> {
+    let Some(token) = cookie_value(headers, "eternity_session") else {
+        return Ok(None);
+    };
+    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    conn.query_row(
+        "SELECT a.id, a.nickname FROM account_sessions s JOIN accounts a ON a.id = s.account_id WHERE s.token_hash = ?1 AND s.expires_at > ?2",
+        rusqlite::params![token_hash, chrono::Utc::now().timestamp()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+fn create_session(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    account_id: i64,
+) -> rusqlite::Result<String> {
+    let token = random_token().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    conn.execute(
+        "INSERT INTO account_sessions (token_hash, account_id, expires_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            token_hash,
+            account_id,
+            chrono::Utc::now().timestamp() + 60 * 60 * 24 * 30
+        ],
+    )?;
+    Ok(token)
+}
+
+fn session_cookie(token: &str, max_age: i64) -> String {
+    let secure = if std::env::var("SECURE_COOKIES").as_deref() == Ok("0") {
+        ""
+    } else {
+        "; Secure"
+    };
+    format!("eternity_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+}
+
+#[derive(Deserialize)]
+struct VoteInput {
+    comment_id: String,
+    #[serde(default)]
+    voter_key: String,
+    direction: i8,
+}
+
+fn list_comments(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+) -> rusqlite::Result<Vec<Comment>> {
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let mut stmt = conn.prepare("SELECT c.id, c.parent_id, c.nickname, c.message, c.eternity_date, c.utc_date, COUNT(CASE WHEN v.direction = 1 THEN 1 END), COUNT(CASE WHEN v.direction = -1 THEN 1 END), c.owner_account_id FROM comments c LEFT JOIN comment_votes v ON v.comment_id = c.id GROUP BY c.id ORDER BY c.id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(Comment {
+            id: row.get(0)?,
+            parent_id: row.get(1)?,
+            nickname: row.get(2)?,
+            message: row.get(3)?,
+            eternity_date: row.get(4)?,
+            utc_date: row.get(5)?,
+            upvotes: row.get(6)?,
+            downvotes: row.get(7)?,
+            owner_account_id: row.get(8)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn save_vote(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    vote: &VoteInput,
+) -> rusqlite::Result<()> {
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    conn.execute("INSERT INTO comment_votes (comment_id, voter_key, direction) VALUES (?1, ?2, ?3) ON CONFLICT(comment_id, voter_key) DO UPDATE SET direction = excluded.direction", rusqlite::params![vote.comment_id, vote.voter_key, vote.direction])?;
+    Ok(())
+}
+
+fn save_comment(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    comment: &Comment,
+) -> rusqlite::Result<()> {
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    conn.execute(
+        "INSERT INTO comments (id, parent_id, nickname, message, eternity_date, utc_date, owner_account_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![comment.id, comment.parent_id, comment.nickname, comment.message, comment.eternity_date, comment.utc_date, comment.owner_account_id],
+    )?;
+    Ok(())
+}
+
 fn init_db(path: &str) -> rusqlite::Result<()> {
     rusqlite::Connection::open(path)?.execute_batch("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL, display_order INTEGER NOT NULL);")
 }
@@ -1115,6 +930,7 @@ fn response(
     path: &str,
     snapshot: &Arc<RwLock<Snapshot>>,
     db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    comments_db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
     uptime: &Uptime,
 ) -> (u16, &'static str, Vec<u8>) {
     let json = |value: serde_json::Value| {
@@ -1150,6 +966,18 @@ fn response(
                 (500, "text/plain; charset=utf-8", b"Database error".to_vec())
             }
         },
+        "/api/comments" => match list_comments(comments_db) {
+            Ok(items) => json(serde_json::to_value(items).unwrap()),
+            Err(error) => {
+                eprintln!("[ERROR] Comments SQLite: {error}");
+                (500, "text/plain; charset=utf-8", b"Database error".to_vec())
+            }
+        },
+        path if path.starts_with("/api/comments/") && path.ends_with("/vote") => (
+            405,
+            "text/plain; charset=utf-8",
+            b"Method not allowed".to_vec(),
+        ),
         "/api/config" => json(
             serde_json::json!({"source_url": std::env::var("SOURCE_URL").unwrap_or_default(), "repository_url": std::env::var("REPOSITORY_URL").unwrap_or_default()}),
         ),
@@ -1201,20 +1029,523 @@ fn serve(
     server: Server,
     snapshot: Arc<RwLock<Snapshot>>,
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    comments_db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     uptime: Arc<Uptime>,
 ) {
-    for request in server.incoming_requests() {
-        let (status, content_type, body) = if request.method() == &tiny_http::Method::Get {
-            response(request.url(), &snapshot, &db, &uptime)
+    for mut request in server.incoming_requests() {
+        let method = request.method().clone();
+        let url = request.url().to_string();
+        let account = session_account(&comments_db, request.headers())
+            .ok()
+            .flatten();
+        let mut set_cookie = None;
+        let (status, content_type, body) = if method == tiny_http::Method::Get {
+            if url.split('?').next() == Some("/api/account") {
+                (200, "application/json; charset=utf-8", serde_json::to_vec(&serde_json::json!({"nickname": account.as_ref().map(|(_, nickname)| nickname)})).unwrap())
+            } else {
+                response(&url, &snapshot, &db, &comments_db, &uptime)
+            }
+        } else if method == tiny_http::Method::Post
+            && (url == "/api/account/register" || url == "/api/account/login")
+        {
+            let ip = request
+                .remote_addr()
+                .map(|addr| addr.ip().to_string())
+                .unwrap_or_else(|| "unknown".into());
+            if !origin_matches_host(request.headers()) {
+                (
+                    403,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"invalid_origin\"}".to_vec(),
+                )
+            } else if !check_account_attempt(&comments_db, &ip) {
+                (
+                    429,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"too_many_attempts\"}".to_vec(),
+                )
+            } else {
+                let mut raw = Vec::new();
+                let parsed = request
+                    .as_reader()
+                    .take(2048)
+                    .read_to_end(&mut raw)
+                    .is_ok()
+                    .then(|| serde_json::from_slice::<AccountInput>(&raw).ok())
+                    .flatten();
+                match parsed {
+                    Some(input)
+                        if input.nickname.trim().chars().count() >= 3
+                            && input.nickname.trim().chars().count() <= 24
+                            && input
+                                .nickname
+                                .trim()
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                            && input.password.chars().count() >= 10
+                            && input.password.len() <= 256 =>
+                    {
+                        let nickname = input.nickname.trim();
+                        let result: rusqlite::Result<Option<i64>> = (|| {
+                            let conn = comments_db
+                                .lock()
+                                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                            if url.ends_with("register") {
+                                let mut salt = [0u8; 16];
+                                getrandom::fill(&mut salt)
+                                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                                let salt_hex: String =
+                                    salt.iter().map(|b| format!("{b:02x}")).collect();
+                                let hash = password_hash(&input.password, &salt);
+                                match conn.execute("INSERT INTO accounts (nickname, password_salt, password_hash) VALUES (?1, ?2, ?3)", rusqlite::params![nickname, salt_hex, hash]) {
+                                Ok(_) => Ok(Some(conn.last_insert_rowid())),
+                                Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::ConstraintViolation => Ok(None),
+                                Err(error) => Err(error),
+                            }
+                            } else {
+                                let found = conn.query_row("SELECT id, password_salt, password_hash FROM accounts WHERE nickname = ?1 COLLATE NOCASE", [nickname], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).optional()?;
+                                Ok(found.and_then(|(id, salt_hex, expected)| {
+                                    let salt: Vec<u8> = salt_hex
+                                        .as_bytes()
+                                        .chunks_exact(2)
+                                        .filter_map(|pair| {
+                                            std::str::from_utf8(pair)
+                                                .ok()
+                                                .and_then(|s| u8::from_str_radix(s, 16).ok())
+                                        })
+                                        .collect();
+                                    password_matches(&input.password, &salt, &expected)
+                                        .then_some(id)
+                                }))
+                            }
+                        })();
+                        match result {
+                            Ok(Some(account_id)) => {
+                                match create_session(&comments_db, account_id) {
+                                    Ok(token) => {
+                                        set_cookie =
+                                            Some(session_cookie(&token, 60 * 60 * 24 * 30));
+                                        (
+                                            200,
+                                            "application/json; charset=utf-8",
+                                            b"{\"ok\":true}".to_vec(),
+                                        )
+                                    }
+                                    Err(_) => (
+                                        500,
+                                        "application/json; charset=utf-8",
+                                        b"{\"error\":\"session_failed\"}".to_vec(),
+                                    ),
+                                }
+                            }
+                            Ok(None) => (
+                                400,
+                                "application/json; charset=utf-8",
+                                b"{\"error\":\"account_unavailable\"}".to_vec(),
+                            ),
+                            Err(error) => {
+                                eprintln!("[ERROR] Account SQLite: {error}");
+                                (
+                                    500,
+                                    "application/json; charset=utf-8",
+                                    b"{\"error\":\"account_failed\"}".to_vec(),
+                                )
+                            }
+                        }
+                    }
+                    _ => (
+                        400,
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"invalid_account\"}".to_vec(),
+                    ),
+                }
+            }
+        } else if method == tiny_http::Method::Post && url == "/api/account/logout" {
+            if !origin_matches_host(request.headers()) {
+                (
+                    403,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"invalid_origin\"}".to_vec(),
+                )
+            } else {
+                if let Some(token) = cookie_value(request.headers(), "eternity_session") {
+                    if let Ok(conn) = comments_db.lock() {
+                        let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+                        let _ = conn.execute(
+                            "DELETE FROM account_sessions WHERE token_hash = ?1",
+                            [token_hash],
+                        );
+                    }
+                }
+                set_cookie = Some(session_cookie("", 0));
+                (
+                    200,
+                    "application/json; charset=utf-8",
+                    b"{\"ok\":true}".to_vec(),
+                )
+            }
+        } else if method == tiny_http::Method::Post && url == "/api/account/password" {
+            let ip = request
+                .remote_addr()
+                .map(|addr| addr.ip().to_string())
+                .unwrap_or_else(|| "unknown".into());
+            if !origin_matches_host(request.headers()) {
+                (
+                    403,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"invalid_origin\"}".to_vec(),
+                )
+            } else if !check_account_attempt(&comments_db, &ip) {
+                (
+                    429,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"too_many_attempts\"}".to_vec(),
+                )
+            } else {
+                let mut raw = Vec::new();
+                let input = request
+                    .as_reader()
+                    .take(2048)
+                    .read_to_end(&mut raw)
+                    .is_ok()
+                    .then(|| serde_json::from_slice::<ChangePasswordInput>(&raw).ok())
+                    .flatten();
+                match (account, input) {
+                    (Some((account_id, _)), Some(input))
+                        if input.new_password.chars().count() >= 10
+                            && input.new_password.len() <= 256 =>
+                    {
+                        let updated = comments_db.lock().ok().is_some_and(|conn| {
+                        let credentials = conn.query_row(
+                            "SELECT password_salt, password_hash FROM accounts WHERE id = ?1",
+                            [account_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        ).optional().ok().flatten();
+                        let Some((salt_hex, expected)) = credentials else { return false; };
+                        let salt: Vec<u8> = salt_hex.as_bytes().chunks_exact(2)
+                            .filter_map(|pair| std::str::from_utf8(pair).ok().and_then(|s| u8::from_str_radix(s, 16).ok()))
+                            .collect();
+                        if !password_matches(&input.current_password, &salt, &expected) { return false; }
+                        let mut new_salt = [0u8; 16];
+                        if getrandom::fill(&mut new_salt).is_err() { return false; }
+                        let new_salt_hex: String = new_salt.iter().map(|b| format!("{b:02x}")).collect();
+                        let new_hash = password_hash(&input.new_password, &new_salt);
+                        if conn.execute("UPDATE accounts SET password_salt = ?1, password_hash = ?2 WHERE id = ?3", rusqlite::params![new_salt_hex, new_hash, account_id]).is_err() { return false; }
+                        if let Some(token) = cookie_value(request.headers(), "eternity_session") {
+                            let token_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+                            let _ = conn.execute("DELETE FROM account_sessions WHERE account_id = ?1 AND token_hash != ?2", rusqlite::params![account_id, token_hash]);
+                        }
+                        true
+                    });
+                        if updated {
+                            (
+                                200,
+                                "application/json; charset=utf-8",
+                                b"{\"ok\":true}".to_vec(),
+                            )
+                        } else {
+                            (
+                                403,
+                                "application/json; charset=utf-8",
+                                b"{\"error\":\"invalid_current_password\"}".to_vec(),
+                            )
+                        }
+                    }
+                    (None, _) => (
+                        401,
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"login_required\"}".to_vec(),
+                    ),
+                    _ => (
+                        400,
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"invalid_password\"}".to_vec(),
+                    ),
+                }
+            }
+        } else if method == tiny_http::Method::Post && url == "/api/account/delete" {
+            let ip = request
+                .remote_addr()
+                .map(|addr| addr.ip().to_string())
+                .unwrap_or_else(|| "unknown".into());
+            if !origin_matches_host(request.headers()) {
+                (
+                    403,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"invalid_origin\"}".to_vec(),
+                )
+            } else if !check_account_attempt(&comments_db, &ip) {
+                (
+                    429,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"too_many_attempts\"}".to_vec(),
+                )
+            } else {
+                match account {
+                    Some((account_id, _)) => {
+                        let mut raw = Vec::new();
+                        let parsed = request
+                            .as_reader()
+                            .take(2048)
+                            .read_to_end(&mut raw)
+                            .is_ok()
+                            .then(|| serde_json::from_slice::<PasswordInput>(&raw).ok())
+                            .flatten();
+                        let valid_password = parsed.is_some_and(|input| {
+                        comments_db
+                            .lock()
+                            .ok()
+                            .and_then(|conn| {
+                                conn.query_row(
+                                    "SELECT password_salt, password_hash FROM accounts WHERE id = ?1",
+                                    [account_id],
+                                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                                )
+                                .optional()
+                                .ok()
+                                .flatten()
+                            })
+                            .is_some_and(|(salt_hex, expected)| {
+                                let salt: Vec<u8> = salt_hex
+                                    .as_bytes()
+                                    .chunks_exact(2)
+                                    .filter_map(|pair| {
+                                        std::str::from_utf8(pair)
+                                            .ok()
+                                            .and_then(|s| u8::from_str_radix(s, 16).ok())
+                                    })
+                                    .collect();
+                                password_matches(&input.password, &salt, &expected)
+                            })
+                    });
+                        if !valid_password {
+                            (
+                                403,
+                                "application/json; charset=utf-8",
+                                b"{\"error\":\"invalid_password\"}".to_vec(),
+                            )
+                        } else {
+                            let deleted = comments_db.lock().ok().is_some_and(|conn| {
+                            let Ok(tx) = conn.unchecked_transaction() else {
+                                return false;
+                            };
+                            let anon = format!("аноним-{}", account_id);
+                            if tx.execute(
+                                "UPDATE comments SET nickname = ?1, owner_account_id = NULL WHERE owner_account_id = ?2",
+                                rusqlite::params![anon, account_id],
+                            ).is_err() || tx.execute("DELETE FROM accounts WHERE id = ?1", [account_id]).is_err() {
+                                return false;
+                            }
+                            tx.commit().is_ok()
+                        });
+                            if deleted {
+                                set_cookie = Some(session_cookie("", 0));
+                                (
+                                    200,
+                                    "application/json; charset=utf-8",
+                                    b"{\"ok\":true}".to_vec(),
+                                )
+                            } else {
+                                (
+                                    500,
+                                    "application/json; charset=utf-8",
+                                    b"{\"error\":\"delete_failed\"}".to_vec(),
+                                )
+                            }
+                        }
+                    }
+                    None => (
+                        401,
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"login_required\"}".to_vec(),
+                    ),
+                }
+            }
+        } else if method == tiny_http::Method::Post && url == "/api/comments" {
+            if !origin_matches_host(request.headers()) {
+                (
+                    403,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"invalid_origin\"}".to_vec(),
+                )
+            } else {
+                let mut raw = Vec::new();
+                let parsed = request
+                    .as_reader()
+                    .take(16_384)
+                    .read_to_end(&mut raw)
+                    .is_ok()
+                    .then(|| serde_json::from_slice::<CommentInput>(&raw).ok())
+                    .flatten();
+                let result = parsed.and_then(|input| {
+                    (!input.message.trim().is_empty() && input.message.chars().count() <= 4000)
+                        .then_some(input)
+                });
+                match result {
+                    Some(input) => {
+                        let parent = input.parent_id.as_deref();
+                        let parent_valid = parent
+                            .map(|id| {
+                                id.len() <= 64
+                                    && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                                    && list_comments(&comments_db)
+                                        .map(|items| items.iter().any(|item| item.id == id))
+                                        .unwrap_or(false)
+                            })
+                            .unwrap_or(true);
+                        let ip = request
+                            .remote_addr()
+                            .map(|addr| addr.ip().to_string())
+                            .unwrap_or_else(|| "unknown".into());
+                        let now = chrono::Utc::now().timestamp();
+                        let guest_allowed = account.is_some()
+                            || (parent_valid && reserve_guest_comment(&comments_db, &ip, now));
+                        if !parent_valid {
+                            (
+                                400,
+                                "application/json; charset=utf-8",
+                                b"{\"error\":\"invalid_parent\"}".to_vec(),
+                            )
+                        } else if !guest_allowed {
+                            (
+                                429,
+                                "application/json; charset=utf-8",
+                                b"{\"error\":\"guest_limit\"}".to_vec(),
+                            )
+                        } else {
+                            let state = snapshot.read().unwrap().clone();
+                            let comment = Comment {
+                                id: format!(
+                                    "{}-{:x}",
+                                    now,
+                                    COMMENT_ID.fetch_add(1, AtomicOrdering::Relaxed)
+                                ),
+                                parent_id: input.parent_id,
+                                nickname: account
+                                    .as_ref()
+                                    .map(|(_, name)| name.clone())
+                                    .unwrap_or_else(|| {
+                                        let suffix = random_token().unwrap_or_default();
+                                        format!("аноним-{}", &suffix[..8.min(suffix.len())])
+                                    }),
+                                message: input.message.trim().to_string(),
+                                eternity_date: format!(
+                                    "{}.{}.{}.{}.{}.{}.{}.{}:{}",
+                                    state.calendar[7],
+                                    state.calendar[6],
+                                    state.calendar[5],
+                                    state.calendar[4],
+                                    state.calendar[3],
+                                    state.calendar[2],
+                                    state.calendar[1],
+                                    state.calendar[0],
+                                    state.current_number
+                                ),
+                                utc_date: chrono::Utc::now()
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                upvotes: 0,
+                                downvotes: 0,
+                                owner_account_id: account.as_ref().map(|(id, _)| *id),
+                            };
+                            match save_comment(&comments_db, &comment) {
+                                Ok(()) => (
+                                    201,
+                                    "application/json; charset=utf-8",
+                                    serde_json::to_vec(&comment).unwrap(),
+                                ),
+                                Err(error) => {
+                                    eprintln!("[ERROR] Comments SQLite: {error}");
+                                    (500, "text/plain; charset=utf-8", b"Database error".to_vec())
+                                }
+                            }
+                        }
+                    }
+                    None => (
+                        400,
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"invalid_comment\"}".to_vec(),
+                    ),
+                }
+            }
+        } else if method == tiny_http::Method::Post && url == "/api/comments/vote" {
+            if !origin_matches_host(request.headers()) {
+                (
+                    403,
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"invalid_origin\"}".to_vec(),
+                )
+            } else {
+                let mut raw = Vec::new();
+                let parsed = request
+                    .as_reader()
+                    .take(2048)
+                    .read_to_end(&mut raw)
+                    .is_ok()
+                    .then(|| serde_json::from_slice::<VoteInput>(&raw).ok())
+                    .flatten();
+                match parsed {
+                    Some(vote)
+                        if vote.comment_id.len() <= 64
+                            && vote
+                                .comment_id
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+                            && (vote.direction == 1 || vote.direction == -1)
+                            && list_comments(&comments_db)
+                                .map(|items| {
+                                    items.iter().any(|comment| comment.id == vote.comment_id)
+                                })
+                                .unwrap_or(false) =>
+                    {
+                        let vote_identity = account
+                            .as_ref()
+                            .map(|(id, _)| format!("account:{id}"))
+                            .unwrap_or_else(|| {
+                                request
+                                    .remote_addr()
+                                    .map(|addr| format!("ip:{}", addr.ip()))
+                                    .unwrap_or_else(|| "ip:unknown".into())
+                            });
+                        let vote = VoteInput {
+                            voter_key: vote_identity,
+                            ..vote
+                        };
+                        match save_vote(&comments_db, &vote) {
+                            Ok(()) => (
+                                200,
+                                "application/json; charset=utf-8",
+                                b"{\"ok\":true}".to_vec(),
+                            ),
+                            Err(error) => {
+                                eprintln!("[ERROR] Vote SQLite: {error}");
+                                (
+                                    404,
+                                    "application/json; charset=utf-8",
+                                    b"{\"error\":\"vote_failed\"}".to_vec(),
+                                )
+                            }
+                        }
+                    }
+                    _ => (
+                        400,
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"invalid_vote\"}".to_vec(),
+                    ),
+                }
+            }
         } else {
             (405, "text/plain", b"Method not allowed".to_vec())
         };
         let header = Header::from_bytes("Content-Type", content_type).unwrap();
-        let _ = request.respond(
-            Response::from_data(body)
-                .with_status_code(StatusCode(status))
-                .with_header(header),
-        );
+        let outgoing = Response::from_data(body)
+            .with_status_code(StatusCode(status))
+            .with_header(header);
+        let outgoing = if let Some(cookie) = set_cookie {
+            outgoing.with_header(Header::from_bytes("Set-Cookie", cookie).unwrap())
+        } else {
+            outgoing
+        };
+        let _ = request.respond(outgoing);
     }
 }
 
@@ -1235,6 +1566,32 @@ fn main() {
     let db = Arc::new(std::sync::Mutex::new(
         rusqlite::Connection::open(&db_path).expect("Cannot open SQLite database"),
     ));
+    let comments_path = std::env::var("COMMENTS_DATABASE_PATH")
+        .unwrap_or_else(|_| "eternity_comments.sqlite3".into());
+    let comments_connection =
+        rusqlite::Connection::open(&comments_path).expect("Cannot open comments SQLite database");
+    comments_connection.execute_batch("CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, parent_id TEXT, nickname TEXT NOT NULL, message TEXT NOT NULL, eternity_date TEXT NOT NULL, utc_date TEXT NOT NULL); CREATE TABLE IF NOT EXISTS comment_votes (comment_id TEXT NOT NULL, voter_key TEXT NOT NULL, direction INTEGER NOT NULL CHECK(direction IN (-1, 1)), PRIMARY KEY(comment_id, voter_key), FOREIGN KEY(comment_id) REFERENCES comments(id));")
+        .expect("Cannot initialize comments SQLite database");
+    let has_owner = {
+        let mut stmt = comments_connection
+            .prepare("PRAGMA table_info(comments)")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|name| name == "owner_account_id")
+    };
+    if !has_owner {
+        comments_connection
+            .execute(
+                "ALTER TABLE comments ADD COLUMN owner_account_id INTEGER",
+                [],
+            )
+            .expect("Cannot migrate comments table");
+    }
+    comments_connection.execute_batch("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, nickname TEXT NOT NULL COLLATE NOCASE UNIQUE, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS account_sessions (token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS guest_comments (ip TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS guest_comments_ip_time ON guest_comments(ip, created_at); CREATE TABLE IF NOT EXISTS account_attempts (ip TEXT NOT NULL, attempted_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS account_attempts_ip_time ON account_attempts(ip, attempted_at); DELETE FROM guest_comments WHERE created_at < unixepoch() - 3600; DELETE FROM account_attempts WHERE attempted_at < unixepoch() - 3600;")
+        .expect("Cannot initialize account tables");
+    let comments_db = Arc::new(std::sync::Mutex::new(comments_connection));
     let address = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let server =
         Server::http(&address).unwrap_or_else(|e| panic!("Cannot listen on {address}: {e}"));
@@ -1260,7 +1617,7 @@ fn main() {
     let snapshot = Arc::new(RwLock::new(Snapshot::new(&cal, start_iter, &current)));
     let server_snapshot = Arc::clone(&snapshot);
     let server_uptime = Arc::clone(&uptime);
-    std::thread::spawn(move || serve(server, server_snapshot, db, server_uptime));
+    std::thread::spawn(move || serve(server, server_snapshot, db, comments_db, server_uptime));
     println!("[INFO] HTTP: http://{address}");
 
     let mut checkpoint = BigUint::from_u128(1);
@@ -1312,7 +1669,15 @@ fn main() {
             &mut start_iter,
             &mut current,
             &mut sieve,
-            |number| collatz_converges(number, &mut checkpoint, &mut hare, CYCLE_DETECTION_AFTER),
+            |number, precalc| {
+                collatz_converges(
+                    number,
+                    precalc,
+                    &mut checkpoint,
+                    &mut hare,
+                    CYCLE_DETECTION_AFTER,
+                )
+            },
         );
         let (processed, tick) = match result {
             Ok(Some(result)) => result,
