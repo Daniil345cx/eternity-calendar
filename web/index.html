@@ -10,6 +10,21 @@
       content="Календарь вечности: наблюдение за проверкой гипотезы Коллатца.">
     <title>Календарь вечности</title>
     <script>
+      /*
+      @licstart The following is the entire license notice for the
+      JavaScript code in this page.
+      Copyright (C) 2026 Daniil345c
+      This JavaScript is free software under the GNU AGPL version 3 only.
+      You can redistribute it and/or modify it under the terms of that license.
+      It is distributed WITHOUT ANY WARRANTY; without even the implied
+      warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+      See https://www.gnu.org/licenses/agpl-3.0.html for details.
+      Corresponding source: /index.html
+      @licend The above is the entire license notice for the JavaScript code
+      in this page.
+      */
+    </script>
+    <script>
       if (document.cookie.split(";").some((item) => /^\s*eternity-counter=(slow|fast)\s*$/.test(item))) {
         document.documentElement.classList.add("safety-accepted");
       }
@@ -101,8 +116,9 @@
           </form>
           <div id="comments-list" aria-live="polite"><p class="empty">Загружаем комментарии…</p></div>
         </section>
-      </main>
-    </div>
+  </main>
+  <footer><a href="/javascript.html" data-jslicense="1">JavaScript license information</a></footer>
+</div>
     <dialog id="event-dialog" aria-labelledby="dialog-title"
       aria-describedby="dialog-description">
       <div
