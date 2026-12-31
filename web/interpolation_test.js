@@ -61,7 +61,7 @@ Deno.test("carries at u128 MAX through calendar digits", () => {
   equal(result.progress, 0n);
   equal(result.calendar.join(","), "0,0,1,0,0,0,0,0");
 });
-Deno.test("carries from years into epochs", () => {
+Deno.test("carries through the full calendar range", () => {
   const result = interpolate(
     state({
       progress: String(RADIX - 1n),
@@ -72,7 +72,7 @@ Deno.test("carries from years into epochs", () => {
   );
   equal(result.calendar.join(","), "0,0,0,0,0,0,0,5");
 });
-Deno.test("wraps all eight calendar digits", () => {
+Deno.test("wraps the full 1024-bit calendar", () => {
   const result = interpolate(
     state({
       progress: String(RADIX - 1n),

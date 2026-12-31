@@ -57,8 +57,8 @@ try {
   language = savedLanguage === "en" || (!savedLanguage && navigator.language.toLowerCase().startsWith("en")) ? "en" : "ru";
 } catch { /* Storage may be disabled; Russian remains the default. */ }
 const labelsByLanguage = {
-  ru: ["Секунды Вечности", "Минуты Вечности", "Часы Вечности", "Дни Вечности", "Недели Вечности", "Месяцы Вечности", "Годы Вечности", "Эпохи Вечности"],
-  en: ["Eternity seconds", "Eternity minutes", "Eternity hours", "Eternity days", "Eternity weeks", "Eternity months", "Eternity years", "Eternity ages"],
+  ru: ["Секунды Вечности", "Минуты Вечности", "Часы Вечности", "Дни Вечности", "Недели Вечности", "Месяцы Вечности", "Годы Вечности"],
+  en: ["Eternity seconds", "Eternity minutes", "Eternity hours", "Eternity days", "Eternity weeks", "Eternity months", "Eternity years"],
 };
 const labels = labelsByLanguage[language];
 const format = (value) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
@@ -101,6 +101,13 @@ if (counterMode !== "slow" && counterMode !== "fast") counterMode = null;
 let lastVisualFrame = 0;
 let replyTo = null;
 let commentsCache = [];
+let localComments = [];
+let commentsCursor = null;
+let commentsPages = 0;
+let commentsBusy = false;
+let commentsRefreshPending = false;
+let commentsIncludeNewPending = false;
+let commentsObserver = null;
 let account = null;
 let accountMode = "login";
 let voterKey;
@@ -118,7 +125,10 @@ function renderComments() {
   const t = translations[language];
   const list = $("comments-list");
   const byParent = new Map();
-  for (const comment of commentsCache) {
+  const commentElements = [];
+  const allComments = [...commentsCache, ...localComments.filter((comment) => !commentsCache.some((item) => item.id === comment.id))];
+  const pagedIds = new Set(commentsCache.map((comment) => comment.id));
+  for (const comment of allComments) {
     const key = comment.parent_id || "";
     if (!byParent.has(key)) byParent.set(key, []);
     byParent.get(key).push(comment);
@@ -129,6 +139,7 @@ function renderComments() {
       if (ancestors.has(comment.id)) continue;
       const thread = document.createElement("article");
       thread.className = "comment-thread";
+      if (pagedIds.has(comment.id)) commentElements.push(thread);
       thread.style.marginLeft = `${Math.min(depth * 22, maxIndent)}px`;
       const card = document.createElement("div");
       card.className = "comment-card";
@@ -143,7 +154,7 @@ function renderComments() {
       meta.append(nickname, eternal, utc);
       card.append(meta);
       if (comment.parent_id) {
-        const target = commentsCache.find((item) => item.id === comment.parent_id);
+        const target = allComments.find((item) => item.id === comment.parent_id);
         const label = document.createElement("p");
         label.className = "comment-target";
         label.textContent = `${t.replyTo} ${target?.nickname || "[deleted]"}`;
@@ -171,6 +182,12 @@ function renderComments() {
           });
           if (!response.ok) return;
           try { localStorage.setItem(`eternity-vote:${comment.id}`, String(direction)); } catch { /* Vote still applies on the server. */ }
+          if (localComments.some((item) => item.id === comment.id)) {
+            if (currentVote === "1") comment.upvotes--;
+            if (currentVote === "-1") comment.downvotes--;
+            if (direction === 1) comment.upvotes++;
+            else comment.downvotes++;
+          }
           await updateComments();
         });
         votes.append(vote);
@@ -194,7 +211,7 @@ function renderComments() {
         form.addEventListener("submit", async (event) => {
           event.preventDefault(); submit.disabled = true;
           const response = await fetch("/api/comments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_id: comment.id, message: textarea.value }) });
-          if (response.ok) await updateComments();
+          if (response.ok) addPostedComment(await response.json());
           else { submit.disabled = false; textarea.setCustomValidity(t.replyFailed); textarea.reportValidity(); }
         });
         thread.append(form); textarea.focus();
@@ -209,22 +226,91 @@ function renderComments() {
   };
   list.replaceChildren();
   renderBranch("", list, 0);
-  if (!commentsCache.length) {
+  if (!allComments.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = t.noComments;
     list.append(empty);
   }
+  commentsObserver?.disconnect();
+  if (commentsCursor !== null && commentsCache.length) {
+    const trigger = commentElements[Math.max(0, commentElements.length - 6)];
+    if (trigger && typeof IntersectionObserver !== "undefined") {
+      commentsObserver = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) loadMoreComments();
+      });
+      commentsObserver.observe(trigger);
+    }
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "comment-reply";
+    more.textContent = language === "ru" ? "Загрузить ещё" : "Load more";
+    more.addEventListener("click", loadMoreComments);
+    list.append(more);
+  }
 }
 
-async function updateComments() {
+function addPostedComment(comment) {
+  localComments.push(comment);
+  renderComments();
+}
+
+async function fetchCommentsPage(cursor) {
+  const url = cursor === null ? "/api/comments" : `/api/comments?cursor=${encodeURIComponent(cursor)}`;
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error("comments unavailable");
+  const page = await response.json();
+  if (!Array.isArray(page.comments) || !(page.next_cursor === null || typeof page.next_cursor === "string")) throw new Error("invalid comments page");
+  return page;
+}
+
+async function loadMoreComments() {
+  if (commentsBusy || commentsCursor === null) return;
+  commentsBusy = true;
   try {
-    const response = await fetch("/api/comments", { cache: "no-store" });
-    if (!response.ok) throw new Error("comments unavailable");
-    commentsCache = await response.json();
+    const page = await fetchCommentsPage(commentsCursor);
+    const known = new Set(commentsCache.map((comment) => comment.id));
+    for (const comment of page.comments) {
+      if (!known.has(comment.id)) { commentsCache.push(comment); known.add(comment.id); }
+    }
+    commentsCursor = page.next_cursor;
+    commentsPages++;
     renderComments();
   } catch {
-    $("comments-list").textContent = translations[language].loadCommentsFailed;
+    $("comment-status").textContent = translations[language].loadCommentsFailed;
+  } finally {
+    commentsBusy = false;
+    if (commentsRefreshPending) { const includeNew = commentsIncludeNewPending; commentsRefreshPending = false; commentsIncludeNewPending = false; updateComments(includeNew); }
+  }
+}
+
+async function updateComments(includeNew = false) {
+  if (commentsBusy) { commentsRefreshPending = true; commentsIncludeNewPending ||= includeNew; return; }
+  commentsBusy = true;
+  try {
+    const refreshed = [];
+    const known = new Set();
+    let cursor = null;
+    let pages = 0;
+    do {
+      const page = await fetchCommentsPage(cursor);
+      for (const comment of page.comments) {
+        if (!known.has(comment.id)) { refreshed.push(comment); known.add(comment.id); }
+      }
+      cursor = page.next_cursor;
+      pages++;
+    } while (cursor !== null && pages < Math.max(1, commentsPages + (includeNew && commentsCursor === null ? 1 : 0)));
+    commentsCache = refreshed;
+    localComments = localComments.filter((comment) => !known.has(comment.id));
+    commentsCursor = cursor;
+    commentsPages = pages;
+    renderComments();
+  } catch {
+    if (!commentsPages) $("comments-list").textContent = translations[language].loadCommentsFailed;
+    else $("comment-status").textContent = translations[language].loadCommentsFailed;
+  } finally {
+    commentsBusy = false;
+    if (commentsRefreshPending) { const includeNew = commentsIncludeNewPending; commentsRefreshPending = false; commentsIncludeNewPending = false; updateComments(includeNew); }
   }
 }
 
@@ -237,7 +323,12 @@ function renderAccount() {
     const menu = document.createElement("details"); menu.className = "account-menu";
     const summary = document.createElement("summary"); summary.textContent = t.accountMenu;
     const logout = document.createElement("button"); logout.type = "button"; logout.textContent = t.logout;
-    logout.addEventListener("click", async () => { await fetch("/api/account/logout", { method: "POST" }); account = null; renderAccount(); });
+    logout.addEventListener("click", async () => {
+      try {
+        const response = await fetch("/api/account/logout", { method: "POST" });
+        if (response.ok) { account = null; renderAccount(); }
+      } catch { /* Keep the displayed account when logout could not be confirmed. */ }
+    });
     const changePassword = document.createElement("button"); changePassword.type = "button"; changePassword.textContent = t.changePassword;
     changePassword.addEventListener("click", () => {
       accountMode = "password";
@@ -325,9 +416,9 @@ $("comment-form").addEventListener("submit", async (event) => {
       body: JSON.stringify(payload),
     });
     if (!response.ok) throw new Error("comment rejected");
+    addPostedComment(await response.json());
     $("comment-message").value = "";
     status.textContent = translations[language].published;
-    await updateComments();
   } catch {
     status.textContent = translations[language].publishFailed;
   } finally { button.disabled = false; }
@@ -438,9 +529,8 @@ function render() {
     $("uptime").textContent = formatUptime(uptime, language);
   }
   const result = synchronizer.value(performance.now());
-  result.calendar.forEach((value, i) => {
-    cells[i].textContent = format(value);
-  });
+  for (let i = 0; i < 6; i++) cells[i].textContent = format(result.calendar[i]);
+  cells[6].textContent = format(result.calendar[6] + result.calendar[7] * RADIX);
   $("current-number").textContent = format(result.current);
   $("status").classList.toggle(
     "offline",
@@ -466,7 +556,7 @@ function validState(data) {
     data.instance_id.length > 0 && Number.isSafeInteger(data.sequence) &&
     data.sequence >= 0 &&
     decimal(data.current_number) && Array.isArray(data.calendar) &&
-    data.calendar.length === labels.length &&
+    data.calendar.length === 8 &&
     data.calendar.every((x) => decimal(x) && BigInt(x) < RADIX) &&
     decimal(data.progress) && BigInt(data.progress) < RADIX &&
     typeof data.speed === "number" && Number.isFinite(data.speed) &&
@@ -650,12 +740,18 @@ async function updateConfig() {
 }
 
 async function poll(callback, delay) {
-  await callback();
-  setTimeout(() => poll(callback, delay), delay);
+  let nextRun = performance.now();
+  while (true) {
+    await callback();
+    nextRun += delay;
+    const now = performance.now();
+    while (nextRun <= now) nextRun += delay;
+    await new Promise((resolve) => setTimeout(resolve, nextRun - now));
+  }
 }
-poll(updateState, 1000);
+poll(updateState, 100);
 poll(updateEvents, 30000);
-poll(updateComments, 30000);
+updateComments();
 updateConfig();
 const parallaxBackground = document.querySelector(".parallax-background");
 let parallaxFrame = 0;

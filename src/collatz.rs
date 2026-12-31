@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use fs2::FileExt;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -15,7 +16,8 @@ const SIEVE_CACHE_FILE: &str = "sieve_cache.bin";
 const SIEVE_CACHE_TEMP_FILE: &str = "sieve_cache.tmp";
 const SIEVE_CACHE_LOCK_FILE: &str = "sieve_cache.lock";
 const SIEVE_CACHE_MAGIC: [u8; 8] = *b"ETRSIEVE";
-const SIEVE_CACHE_VERSION: u32 = 2;
+const SIEVE_CACHE_VERSION: u32 = 3;
+const SIEVE_CACHE_CHECKSUM_SIZE: u64 = 32;
 pub(super) const SIEVE_CACHE_HEADER_SIZE: u64 = 24;
 pub(super) const POW3: [u64; 33] = [
     1,
@@ -114,18 +116,26 @@ impl SieveCursor {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct BigUint {
-    pub(super) limbs: [u64; MAX_LIMBS],
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BigUintN<const LIMBS: usize> {
+    pub(super) limbs: [u64; LIMBS],
     pub(super) len: usize,
 }
+impl<const LIMBS: usize> PartialEq for BigUintN<LIMBS> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl<const LIMBS: usize> Eq for BigUintN<LIMBS> {}
+pub(super) type BigUint = BigUintN<MAX_LIMBS>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArithmeticError {
     Overflow,
+    SearchLimit,
 }
 
-impl Ord for BigUint {
+impl<const LIMBS: usize> Ord for BigUintN<LIMBS> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.len.cmp(&other.len).then_with(|| {
             self.as_slice()
@@ -136,16 +146,16 @@ impl Ord for BigUint {
     }
 }
 
-impl PartialOrd for BigUint {
+impl<const LIMBS: usize> PartialOrd for BigUintN<LIMBS> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl BigUint {
+impl<const LIMBS: usize> BigUintN<LIMBS> {
     pub(super) fn from_limbs(values: &[u64]) -> Self {
-        assert!(!values.is_empty() && values.len() <= MAX_LIMBS);
-        let mut limbs = [0; MAX_LIMBS];
+        assert!(!values.is_empty() && values.len() <= LIMBS);
+        let mut limbs = [0; LIMBS];
         limbs[..values.len()].copy_from_slice(values);
         Self {
             limbs,
@@ -158,6 +168,39 @@ impl BigUint {
     }
     pub(super) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(super) fn rem_u64(&self, divisor: u64) -> u64 {
+        let mut rem = 0u128;
+        for &limb in self.as_slice().iter().rev() {
+            rem = ((rem << 64) | limb as u128) % divisor as u128;
+        }
+        rem as u64
+    }
+
+    pub(super) fn div_small(&mut self, divisor: u64) {
+        let mut rem = 0u128;
+        for limb in self.limbs[..self.len].iter_mut().rev() {
+            let value = (rem << 64) | *limb as u128;
+            *limb = (value / divisor as u128) as u64;
+            rem = value % divisor as u128;
+        }
+        while self.len > 1 && self.limbs[self.len - 1] == 0 {
+            self.len -= 1;
+        }
+    }
+
+    pub(super) fn sub_assign(&mut self, other: &Self) {
+        let mut borrow = 0u128;
+        for i in 0..self.len {
+            let rhs = other.as_slice().get(i).copied().unwrap_or(0) as u128 + borrow;
+            let lhs = self.limbs[i] as u128;
+            self.limbs[i] = lhs.wrapping_sub(rhs) as u64;
+            borrow = u128::from(lhs < rhs);
+        }
+        while self.len > 1 && self.limbs[self.len - 1] == 0 {
+            self.len -= 1;
+        }
     }
 
     fn copy_from(&mut self, other: &Self) {
@@ -210,14 +253,14 @@ impl BigUint {
                 return;
             }
         }
-        if self.len < MAX_LIMBS {
+        if self.len < LIMBS {
             self.limbs[self.len] = 1;
             self.len += 1;
         }
     }
 
     pub(super) fn add_small(&mut self, value: u128) -> Result<(), ArithmeticError> {
-        if self.len == MAX_LIMBS {
+        if self.len == LIMBS {
             let mut add = value;
             for &limb in self.as_slice() {
                 let (_, carry) = limb.overflowing_add(add as u64);
@@ -286,7 +329,7 @@ impl BigUint {
             carry = value >> 64;
         }
         if carry > 0 {
-            if self.len == MAX_LIMBS {
+            if self.len == LIMBS {
                 return Err(ArithmeticError::Overflow);
             }
             self.limbs[self.len] = carry as u64;
@@ -303,7 +346,7 @@ impl BigUint {
             carry = value >> 64;
         }
         if carry != 0 {
-            if self.len == MAX_LIMBS {
+            if self.len == LIMBS {
                 return Err(ArithmeticError::Overflow);
             }
             self.limbs[self.len] = carry as u64;
@@ -454,6 +497,7 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
     let Some(expected_len) = count
         .checked_mul(12)
         .and_then(|size| size.checked_add(SIEVE_CACHE_HEADER_SIZE))
+        .and_then(|size| size.checked_add(SIEVE_CACHE_CHECKSUM_SIZE))
     else {
         eprintln!(
             "Warning: invalid sieve cache {}: element count overflows",
@@ -476,6 +520,8 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
     let mut residues = Vec::with_capacity(count as usize);
     let mut packed = Vec::with_capacity(count as usize);
     let mut chunk = [0u8; 16 * 1024];
+    let mut checksum = Sha256::new();
+    checksum.update(header);
     let mut remaining = count;
     while remaining > 0 {
         let values = remaining.min((chunk.len() / 12) as u64) as usize;
@@ -486,11 +532,22 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
             );
             return None;
         }
+        checksum.update(&chunk[..values * 12]);
         for bytes in chunk[..values * 12].chunks_exact(12) {
             residues.push(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
             packed.push(u64::from_le_bytes(bytes[4..].try_into().unwrap()));
         }
         remaining -= values as u64;
+    }
+    let mut stored_checksum = [0u8; SIEVE_CACHE_CHECKSUM_SIZE as usize];
+    if reader.read_exact(&mut stored_checksum).is_err()
+        || checksum.finalize().as_slice() != stored_checksum
+    {
+        eprintln!(
+            "Warning: invalid sieve cache {}, rebuilding",
+            path.display()
+        );
+        return None;
     }
     let sieve_size = 1u64 << sieve_bits;
     if residues.is_empty()
@@ -533,10 +590,14 @@ pub(super) fn save_sieve_cache_atomic(
     candidates: &SieveTable,
 ) -> io::Result<()> {
     let mut file = File::create(temp_path)?;
-    file.write_all(&SIEVE_CACHE_MAGIC)?;
-    file.write_all(&SIEVE_CACHE_VERSION.to_le_bytes())?;
-    file.write_all(&(sieve_bits as u32).to_le_bytes())?;
-    file.write_all(&(candidates.len() as u64).to_le_bytes())?;
+    let mut header = Vec::with_capacity(SIEVE_CACHE_HEADER_SIZE as usize);
+    header.extend_from_slice(&SIEVE_CACHE_MAGIC);
+    header.extend_from_slice(&SIEVE_CACHE_VERSION.to_le_bytes());
+    header.extend_from_slice(&(sieve_bits as u32).to_le_bytes());
+    header.extend_from_slice(&(candidates.len() as u64).to_le_bytes());
+    file.write_all(&header)?;
+    let mut checksum = Sha256::new();
+    checksum.update(&header);
     let mut chunk = Vec::with_capacity(16 * 1024);
     for start in (0..candidates.len()).step_by(4 * 1024) {
         chunk.clear();
@@ -545,8 +606,10 @@ pub(super) fn save_sieve_cache_atomic(
             chunk.extend_from_slice(&candidates.residues[index].to_le_bytes());
             chunk.extend_from_slice(&candidates.packed[index].to_le_bytes());
         }
+        checksum.update(&chunk);
         file.write_all(&chunk)?;
     }
+    file.write_all(&checksum.finalize())?;
     file.sync_all()?;
     std::fs::rename(temp_path, path)
 }

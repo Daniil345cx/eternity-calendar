@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 Daniil345c. Licensed under `AGPL-3.0-only`; see [LICENSE](LICENSE).
 
-The server checks Collatz sequences and publishes an estimated cosmic calendar. A dedicated checker process owns the search and state file; on Linux it is pinned to one CPU from the process's allowed CPU set. The HTTP process receives snapshots over a private loopback connection and handles requests on a bounded worker pool. Events, accounts, and comments use SQLite.
+The server checks Collatz sequences and publishes an estimated cosmic calendar. A dedicated checker process owns the search and state file; on Linux it is pinned to one CPU from the process's allowed CPU set. The Axum HTTP process receives snapshots over a private loopback connection. Events, accounts, and comments use SQLite.
 
 ## Build and run
 
@@ -16,6 +16,7 @@ sh build.sh
 Open `http://127.0.0.1:8080/`. Run from the project root so the server can find its files and state. The build writes production assets to `web/dist`; it does not change source files. Deno is needed only for browser tests.
 
 The server has no built-in TLS or authentication proxy. Use HTTPS through a trusted reverse proxy before exposing it publicly.
+Set `TRUSTED_PROXY` to a comma-separated list of directly connected proxy IP addresses to accept forwarded client addresses. Configure the proxy to overwrite or append `X-Forwarded-For`; the server uses its rightmost address. Without this setting, the direct peer address is used.
 
 CPU affinity pins the checker but does not reserve the CPU exclusively. Other processes may still run on that CPU.
 
@@ -35,10 +36,11 @@ CPU affinity pins the checker but does not reserve the CPU exclusively. Other pr
 - `GET /api/state`: current number, calendar, measured speed, and running status.
 - `GET /api/events`: events ordered for display.
 - `GET /api/config`: configured source and repository links.
-- `GET /api/comments` and `GET /api/account`: comments and current account.
+- `GET /api/comments`: up to 30 comments and `next_cursor`; pass the cursor as `?cursor=...` to fetch the next page, or start again to include newer comments.
+- `GET /api/account`: current account.
 - `POST /api/account/{register,login,logout,password,delete}`, `POST /api/comments`, and `POST /api/comments/vote`: account and comment actions.
 
-Write requests validate `Origin` against `Host`. Guest comments are limited to 10 per IP per rolling hour. Passwords require 10-256 characters. Sessions last 30 days; only token hashes are stored. There is no password recovery.
+Write requests validate `Origin` against `Host`. Guest comments are limited to 10 per IP and registered comments to 256 per account per rolling hour. Passwords require 10-256 characters. Sessions last 30 days; only token hashes are stored. There is no password recovery.
 
 ## Checker and limits
 
