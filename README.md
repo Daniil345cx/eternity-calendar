@@ -27,8 +27,7 @@ CPU affinity is best-effort: if reading or setting affinity fails, the checker c
 | `LISTEN_ADDR` | `127.0.0.1:8080` | HTTP listen address |
 | `DATABASE_PATH` | `eternity_events.sqlite3` | Events database |
 | `COMMENTS_DATABASE_PATH` | `eternity_comments.sqlite3` | Accounts and comments database |
-| `SOURCE_URL` | empty | Source link shown on the site |
-| `REPOSITORY_URL` | empty | Repository link shown on the site |
+| `SOURCE_URL` | `https://github.com/Daniil345cx/eternity-calendar` | Source repository link shown on the site |
 | `SECURE_COOKIES` | enabled | Set to `0` for local HTTP development only |
 
 ## API

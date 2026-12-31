@@ -13,7 +13,7 @@ const translations = {
   ru: {
     passwordPolicy: "Пароль должен содержать от 10 до 128 символов ASCII.", accountError: "Не удалось выполнить операцию. Попробуйте ещё раз.", registrationError: "Ник занят или данные не подходят.",
     language: "Язык", about: "Что это?", source: "Исходный код",
-    backend: "Исходный код backend", sourceUnavailable: "Адрес исходного кода не настроен",
+    sourceUnavailable: "Адрес исходного кода не настроен",
     title: "Календарь Вечности", calendar: "Календарь", connecting: "Подключение",
     current: "Текущее число", lastSnapshot: "Последний снимок:", eternalTime: "Текущее время Вечности",
     calendarAria: "Разряды календаря Вечности", utc: "UTC (Гринвич)", unix: "UNIX-время",
@@ -26,14 +26,14 @@ const translations = {
     noData: "Нет данных", retry: "Не удалось получить данные сервера. Повторяем подключение.",
     noTitle: "Без названия", noEvents: "Пока событий нет. Вечность только начинается.",
     eventsError: "Не удалось загрузить события.", comments: "Комментарии", comment: "Комментарий", commentWarning: "Предупреждение! Комментарии вечны, их нельзя удалить или изменить!", postComment: "Зафиксировать в Вечности", login: "Войти", register: "Создать аккаунт", nickname: "Ник", password: "Пароль", newPassword: "Новый пароль", accountMenu: "Меню аккаунта", logout: "Выйти", changePassword: "Сменить пароль", deleteAccount: "Удалить аккаунт", confirmDelete: "Подтвердить удаление", currentPassword: "Текущий пароль", deletePrompt: "Введите пароль для подтверждения.", deleteConfirm: (name) => `Удалить аккаунт «${name}»? Его комментарии останутся анонимными.`, deleteTitle: "Удаление аккаунта", changePasswordTitle: "Смена пароля", wrongDeletePassword: "Неверный пароль. Аккаунт не удалён.", wrongCurrentPassword: "Текущий пароль неверен.", passwordTooShort: "Новый пароль должен содержать не менее 10 символов.", accountUnavailable: "Ник занят или данные не подходят (пароль от 10 символов).", wrongLogin: "Неверный ник или пароль.", anonymousHint: "Без входа комментарий будет анонимным", published: "Комментарий опубликован.", publishFailed: "Не удалось опубликовать. Проверьте введённые данные.", loadCommentsFailed: "Не удалось загрузить комментарии.", noComments: "Комментариев пока нет.", reply: "Ответить", replyTo: "Ответ пользователю", sendReply: "Отправить ответ", replyFailed: "Не удалось отправить ответ", voteFor: "За", voteAgainst: "Против", rating: "Рейтинг", safetyTitle: "Предупреждение о визуальных эффектах", safetyWarning: "Внимание! На странице используются быстро меняющиеся визуальные элементы (счётчик проверенных чисел), которые могут вызвать дискомфорт или приступы у людей с фотосенситивной эпилепсией", safetySlow: "Да, я эпилептик (1 кадр/сек)", safetyFast: "Нет, я не эпилептик", slowCounter: "Щадящий счётчик (1 кадр/сек)", fastCounter: "Быстрый счётчик", counterAria: "Переключить частоту обновления счётчика", what: "Это календарь Вечности. Его смысл не в том чтобы измерять время, а скорее показать, насколько велика и непостижима Вечность.",
-    about1: "Принцип работы: на сервере, на одном ядре работает программа, которая по одному перебирает числа от 1 до... очень большого числа. Проверка идёт на контрпримеры к гипотезе Коллатца - задаче с крайне простой формулировкой - мы берём число, и если оно чётное, то делим на 2, если не чётное умножаем на 3 и прибавляем 1. Если повторять операцию, то в конце концов, как утверждает гипотеза, все числа окажутся в цикле 4 -> 2 -> 1. Однако, никто ещё не доказал, что все числа приходят к этому циклу - они могут расти до бесконечности или образовывать другие большие циклы. Именно такие числа и ищет сервер, пропуская заведомо неподходящие варианты (например, чётные и числа вида 4n+1).",
-    about2: "Когда перебор доходит до 2^128, то счётчик секунд обновляется и прибавляет 1. При этом перебор не сбрасывается, а ищет контрпримеры дальше, и всякий раз когда число становится становится кратно 2^128, добавляется секунда. Но число 2^128 столь огромно, что 1 секунда пройдёт тогда, когда уже погаснут все звёзды и Вселенная погрузится во тьму. Каждая последующая величина - минуты, часы, дни и т.д. - это 2^128 предыдущей. Это очень много. Смысла описывать то насколько это много нет - лучше для этого подходит график космологических событий справа. Для удобства так же приведены время по Гринвичу и UNIX-время.",
+    about1: "Принцип работы: на сервере, на одном ядре работает программа, которая по одному перебирает числа от 1 до... очень большого числа. Проверка идёт на контрпримеры к гипотезе Коллатца - задаче с крайне простой формулировкой - мы берём число, и если оно чётное, то делим на 2, если нечётное умножаем на 3 и прибавляем 1. Если повторять операцию, то в конце концов, как утверждает гипотеза, все числа окажутся в цикле 4 -> 2 -> 1. Однако, никто ещё не доказал, что все числа приходят к этому циклу - они могут расти до бесконечности или образовывать другие большие циклы. Именно такие числа и ищет сервер, пропуская заведомо неподходящие варианты (например, чётные и числа вида 4n+1).",
+    about2: "Когда перебор доходит до 2^128, то счётчик секунд обновляется и прибавляет 1. При этом перебор не сбрасывается, а ищет контрпримеры дальше, и всякий раз, когда число становится кратно 2^128, добавляется секунда. Но число 2^128 столь огромно, что 1 секунда пройдёт тогда, когда уже погаснут все звёзды и Вселенная погрузится во тьму. Каждая последующая величина - минуты, часы, дни и т.д. - это 2^128 предыдущей. Это очень много. Смысла описывать то, насколько это много, нет - лучше для этого подходит график космологических событий. Для удобства также приведены время по Гринвичу и UNIX-время.",
     about3: "При этом реально использовать его для определения времени не стоит - скорость непостоянна, сервер работает не всё время и иногда перезагружается, при нахождении контрпримера сайт полностью остановится (после чего скорее всего больше никогда не заработает снова), а почти все события во Вселенной произойдут ещё до 1 секунды Вечности. Поэтому для удобства все даты Вечности указываются с числом, которое при условии неизменной скорости и непрерывной работе будет проверено.",
     about4: "Если связь с сервером теряется, то числа продолжают обновляется согласно последним полученным данным о скорости перебора. Как только связь восстанавливается - счётчик синхронизируется.",
   },
   en: {
     passwordPolicy: "The password must be 10 to 128 ASCII characters.", accountError: "Could not complete the request. Please try again.", registrationError: "Nickname is taken or the details are invalid.",
-    language: "Language", about: "About", source: "Source code", backend: "Backend source code",
+    language: "Language", about: "About", source: "Source code",
     sourceUnavailable: "Source code address is not configured", title: "Eternity Calendar",
     calendar: "Calendar", connecting: "Connecting", current: "Current number", lastSnapshot: "Last snapshot:",
     eternalTime: "Current Eternity time", calendarAria: "Eternity calendar units", utc: "UTC (Greenwich)",
@@ -545,7 +545,6 @@ function applyLanguage() {
   setText("title", t.title);
   setText("source-unavailable", t.source);
   setText("source-link", t.source);
-  setText("repository-link", t.backend);
   $("source-unavailable").title = t.sourceUnavailable;
   document.querySelector(".topbar nav").setAttribute("aria-label", t.source);
   $("counter-mode").textContent = counterMode === "slow" ? t.slowCounter : t.fastCounter;
@@ -567,7 +566,7 @@ function applyLanguage() {
   $("events-list").setAttribute("aria-label", t.eventsAria);
   $("about-title").textContent = t.about;
   const paragraphs = $("about-dialog").querySelectorAll("p");
-  [t.what, t.about1, t.about2, t.about3, t.about4].forEach((value, i) => { paragraphs[i].textContent = value; });
+  [t.what.replace("не в том чтобы", "не в том, чтобы"), t.about1, t.about2, t.about3, t.about4].forEach((value, i) => { paragraphs[i].textContent = value; });
   setText("about-close", t.close);
   $("about-open").textContent = t.about;
   $("sync-time").textContent = `${t.sync}: ${state ? formatDate(new Date()) : t.waiting.toLowerCase()}`;
@@ -799,27 +798,19 @@ async function updateConfig() {
     });
     if (!response.ok) return;
     const config = await response.json();
-    for (
-      const [id, value] of [["source-link", config.source_url], [
-        "repository-link",
-        config.repository_url,
-      ]]
-    ) {
-      const link = $(id);
-      try {
-        const url = new URL(value);
-        if (!["http:", "https:"].includes(url.protocol)) {
-          throw new Error("invalid protocol");
-        }
-        link.href = url.href;
-        link.hidden = false;
-      } catch {
-        link.hidden = true;
-        link.removeAttribute("href");
+    const link = $("source-link");
+    try {
+      const url = new URL(config.source_url);
+      if (!["http:", "https:"].includes(url.protocol)) {
+        throw new Error("invalid protocol");
       }
+      link.href = url.href;
+      link.hidden = false;
+    } catch {
+      link.hidden = true;
+      link.removeAttribute("href");
     }
-    $("source-unavailable").hidden = !$("source-link").hidden ||
-      !$("repository-link").hidden;
+    $("source-unavailable").hidden = !link.hidden;
   } catch { /* Leave unavailable links hidden. */ }
 }
 

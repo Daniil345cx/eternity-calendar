@@ -27,8 +27,7 @@ sh build.sh
 | `LISTEN_ADDR` | `127.0.0.1:8080` | Адрес HTTP-сервера |
 | `DATABASE_PATH` | `eternity_events.sqlite3` | База событий |
 | `COMMENTS_DATABASE_PATH` | `eternity_comments.sqlite3` | База аккаунтов и комментариев |
-| `SOURCE_URL` | пусто | Ссылка на исходный код |
-| `REPOSITORY_URL` | пусто | Ссылка на репозиторий |
+| `SOURCE_URL` | `https://github.com/Daniil345cx/eternity-calendar` | Ссылка на репозиторий с исходным кодом |
 | `SECURE_COOKIES` | включено | Для локальной разработки по HTTP задайте `0` |
 
 ## API

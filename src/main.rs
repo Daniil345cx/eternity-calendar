@@ -1872,9 +1872,12 @@ fn response(
             "text/plain; charset=utf-8",
             b"Method not allowed".to_vec(),
         ),
-        "/api/config" => json(
-            serde_json::json!({"source_url": std::env::var("SOURCE_URL").unwrap_or_default(), "repository_url": std::env::var("REPOSITORY_URL").unwrap_or_default()}),
-        ),
+        "/api/config" => json(serde_json::json!({
+            "source_url": std::env::var("SOURCE_URL")
+                .ok()
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| "https://github.com/Daniil345cx/eternity-calendar".to_owned()),
+        })),
         path if path.starts_with("/api/") => {
             (404, "text/plain; charset=utf-8", b"Not found".to_vec())
         }
