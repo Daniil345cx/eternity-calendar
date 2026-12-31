@@ -1,104 +1,54 @@
-# Календарь вечности
+# Eternity Calendar
 
-Copyright © 2026 Daniil345c
+Copyright (c) 2026 Daniil345c. Licensed under `AGPL-3.0-only`; see [LICENSE](LICENSE).
 
-Проект распространяется на условиях GNU AGPL версии 3 (`AGPL-3.0-only`). Полный текст лицензии находится в файле [LICENSE](./LICENSE).
+The server checks Collatz sequences and publishes an estimated cosmic calendar. A dedicated checker process owns the search and state file; on Linux it is pinned to one CPU from the process's allowed CPU set. The HTTP process receives snapshots over a private loopback connection and handles requests on a bounded worker pool. Events, accounts, and comments use SQLite.
 
-## Принцип работы
+## Build and run
 
-Сервер последовательно проверяет натуральные числа процессом Коллатца и показывает условный календарь и события из SQLite. Исходный код HTTP-сервера: [`src/main.rs`](src/main.rs), вычислителя и решета: [`src/collatz.rs`](src/collatz.rs); интерфейс: [`web/`](web/); зависимости: [`Cargo.toml`](Cargo.toml) и [`Cargo.lock`](Cargo.lock).
-
-## Запуск
-
-Нужны Rust с поддержкой edition 2024, Cargo, `esbuild` в `PATH` и инструменты сборки C для включённой в сборку SQLite. Из корня проекта:
+Requirements: Rust with Edition 2024 support, Cargo, `esbuild`, and a C build toolchain for bundled SQLite.
 
 ```sh
 sh build.sh
 ./target/release/eternity-calendar
 ```
 
-Скрипт [`build.sh`](build.sh) использует `esbuild` из `PATH`: объединяет `web/app.js` с импортируемым `web/interpolation.js` и минифицирует результат, а также оба подключённых CSS-файла. Production HTML и ресурсы записываются в `web/dist`; исходные файлы не изменяются. Сборка также создаёт `web/dist/javascript.html` с таблицей JavaScript Web Labels для LibreJS; ссылка на неё добавлена в HTML, исходник bundle доступен как `/app.js`, лицензия — `/LICENSE`. `cosmos.css` страницей не подключён, тесты и скрипты сборки браузеру не отправляются, поэтому минифицировать их не требуется. Deno нужен только для клиентских тестов. При повторном запуске сборка обновляет файлы в `web/dist`.
+Open `http://127.0.0.1:8080/`. Run from the project root so the server can find its files and state. The build writes production assets to `web/dist`; it does not change source files. Deno is needed only for browser tests.
 
-Откройте `http://127.0.0.1:8080/`. В терминал выводятся сообщения запуска и ошибки. Пути к статическим файлам, сохранению, блокировке и путь базы по умолчанию разрешаются относительно текущего рабочего каталога, поэтому запускайте программу из корня проекта. Сервер ищет каждый статический файл сначала в `web/dist`, затем в `web`; `/` соответствует `index.html`.
+The server has no built-in TLS or authentication proxy. Use HTTPS through a trusted reverse proxy before exposing it publicly.
 
-Для развёртывания рядом с рабочим каталогом должны находиться файлы интерфейса в `web/dist` или `web`. Встроенного TLS или аутентификации в сервере нет; при публикации за пределы локальной машины используйте соответствующий защищённый обратный прокси.
+CPU affinity pins the checker but does not reserve the CPU exclusively. Other processes may still run on that CPU.
 
-## Конфигурация
+## Configuration
 
-| Переменная | По умолчанию | Назначение |
+| Variable | Default | Purpose |
 |---|---|---|
-| `LISTEN_ADDR` | `127.0.0.1:8080` | Адрес HTTP-сервера. |
-| `DATABASE_PATH` | `eternity_events.sqlite3` | Путь к базе событий SQLite. |
-| `COMMENTS_DATABASE_PATH` | `eternity_comments.sqlite3` | Отдельная база комментариев SQLite. |
-| `SOURCE_URL` | пустая строка | Ссылка на источник для интерфейса. |
-| `REPOSITORY_URL` | пустая строка | Ссылка на репозиторий для интерфейса. |
+| `LISTEN_ADDR` | `127.0.0.1:8080` | HTTP listen address |
+| `DATABASE_PATH` | `eternity_events.sqlite3` | Events database |
+| `COMMENTS_DATABASE_PATH` | `eternity_comments.sqlite3` | Accounts and comments database |
+| `SOURCE_URL` | empty | Source link shown on the site |
+| `REPOSITORY_URL` | empty | Repository link shown on the site |
+| `SECURE_COOKIES` | enabled | Set to `0` for local HTTP development only |
 
-Например:
+## API
 
-```sh
-LISTEN_ADDR=127.0.0.1:8080 DATABASE_PATH=eternity_events.sqlite3 cargo run --locked
-```
+- `GET /api/state`: current number, calendar, measured speed, and running status.
+- `GET /api/events`: events ordered for display.
+- `GET /api/config`: configured source and repository links.
+- `GET /api/comments` and `GET /api/account`: comments and current account.
+- `POST /api/account/{register,login,logout,password,delete}`, `POST /api/comments`, and `POST /api/comments/vote`: account and comment actions.
 
-## HTTP API
+Write requests validate `Origin` against `Host`. Guest comments are limited to 10 per IP per rolling hour. Passwords require 10-256 characters. Sessions last 30 days; only token hashes are stored. There is no password recovery.
 
-Перед показом интерфейса новый посетитель подтверждает предупреждение о быстро меняющемся счётчике. Выбор сохраняется на год в cookie `eternity-counter`: `slow` обновляет визуальный счётчик не чаще 1 раза в секунду, `fast` включает обновление каждый кадр. Переключатель режима остаётся в правой части верхней панели. Запрос снимка состояния выполняется раз в секунду, события и комментарии запрашиваются раз в 30 секунд; визуальная интерполяция работает независимо от частоты синхронизации.
+## Checker and limits
 
-`GET /api/state`, `/api/events`, `/api/config` и `/api/comments` возвращают данные. `GET /api/account` возвращает `{"nickname":...}` для активной сессии или `null`. Поддерживаются также POST-маршруты `/api/account/register`, `/api/account/login`, `/api/account/logout`, `/api/account/password`, `/api/account/delete`, `/api/comments` и `/api/comments/vote`, описанные ниже. Изменяющие запросы проверяют `Origin` относительно `Host`; неподдерживаемый метод возвращает 405, неизвестный путь API — 404.
+For each candidate, the checker applies `n / 2` to even values and `3n + 1` to odd values. It skips candidates proven to reach a smaller value, using a residue sieve and a local cache. This finite search does not prove the Collatz conjecture. Numbers are limited to 2048 bits; an overflow or detected nontrivial cycle stops the checker.
 
-`GET /api/state` возвращает объект:
+One Eternity second represents `2^128 - 1` counted numbers. The browser estimates progress from the last snapshot and measured speed; it is not an authoritative count and must not be used as real time. State is saved to `eternity_state.bin` about every five seconds. A lock prevents another cooperating instance from using the same working directory.
 
-| Поле | Тип и значение |
-|---|---|
-| `instance_id` | Строка, идентификатор экземпляра процесса; меняется при перезапуске. |
-| `sequence` | Число обновлений снимка, счётчик `u64` с переполнением. |
-| `current_number` | Десятичная строка: следующее число для проверки, а не обязательно уже проверенное. |
-| `calendar` | Массив из восьми десятичных строк: секунды, минуты, часы, дни, недели, месяцы, годы и эпохи вечности. |
-| `progress` | Десятичная строка: число проверенных значений в текущей секунде вечности. |
-| `speed` | Количество обработанных натуральных чисел в обычную секунду, включая пропущенные по доказанному правилу, за последний интервал обновления. |
-| `running` | `false` после обнаружения нетривиального цикла или достижения предела числа в 2048 бит; иначе `true`. |
-| `total_uptime_seconds` | Десятичная строка: накопленное время работы процесса в реальных секундах, включая время работы сервера после остановки вычисления. |
-| `utc` | Текущее время ответа в UTC, RFC 3339 с точностью до секунды. |
-| `unix_seconds` | Текущее время ответа в секундах Unix. |
+## Events database
 
-Время ответа формируется отдельно от снимка вычислений. Большие целые передаются строками, чтобы не терять разряды в JavaScript. Снимок и измеренная скорость публикуются примерно каждые 100 мс; проверка времени выполняется каждые 4096 пакетов обработки и может задерживаться отдельной долгой проверкой.
-
-`GET /api/events` возвращает массив объектов с полями `id`, `title`, `description`, `start_time`, `end_time`, `display_order`, упорядоченный по `display_order`, затем `id`. При ошибке чтения базы возвращается 500. `GET /api/config` возвращает строки `source_url` и `repository_url` из соответствующих переменных окружения.
-
-Комментарии, аккаунты и голоса хранятся отдельно от событий в `eternity_comments.sqlite3` (или `COMMENTS_DATABASE_PATH`). API комментариев:
-
-| Метод и путь | Назначение |
-|---|---|
-| `GET /api/comments` | Список комментариев с `id`, `parent_id`, `nickname`, `message`, датами `eternity_date` и `utc_date`, а также `upvotes` и `downvotes`. |
-| `POST /api/comments` | Создать комментарий или ответ. JSON: `{"parent_id":null,"message":"Текст"}`; для ответа укажите существующий `parent_id`. Успешный ответ имеет статус 201. |
-| `POST /api/comments/vote` | Голос за или против. JSON: `{"comment_id":"...","direction":1}` или `direction:-1`. Идентификатор голосующего сервер берёт из аккаунта или IP, повторный голос меняет прежнее направление. |
-
-Гостевые комментарии получают серверный ник вида `аноним-XXXXXXXX` и ограничены 10 сообщениями с одного IP за скользящий час; для вошедших пользователей этот лимит не применяется. Сообщение после обрезки пробелов должно быть непустым и содержать не более 4000 символов. Ник аккаунта должен содержать от 3 до 24 буквенно-цифровых символов, `_` или `-`; пароль — от 10 до 256 символов. Ник аккаунта уникален без учёта регистра. Пароль хранится как PBKDF2-HMAC-SHA256 (210 000 итераций) с уникальной случайной 16-байтовой солью. Вход, регистрация, смена пароля и удаление аккаунта ограничены 20 попытками с одного IP за скользящий час. Сессии имеют срок 30 дней и хранятся в базе только в виде SHA-256-хеша токена. Cookie имеет `HttpOnly; SameSite=Lax`; атрибут `Secure` включён по умолчанию. Все изменяющие запросы требуют совпадающий `Origin` и `Host`. При локальной разработке по HTTP можно задать `SECURE_COOKIES=0`; публичный сайт должен работать за HTTPS. У аккаунтов нет восстановления пароля. Смена пароля требует текущий пароль и завершает остальные сессии аккаунта. Удаление аккаунта требует текущий пароль и сохраняет комментарии с анонимным ником. Ответы отображаются в ветках под комментарием. Все поля проверяются сервером и записываются параметризованным SQL.
-
-Регистрация и вход используют JSON `{"nickname":"...","password":"..."}`. Смена пароля принимает `current_password` и `new_password`, удаление аккаунта — `password`; выход не требует тела. Успешные операции входа и регистрации создают сессию; остальные операции аккаунта требуют её наличия. Пароли в запросах ограничены 256 байтами, тела аккаунта — 2048 байтами, комментария — 16 КиБ, голоса — 2048 байтами.
-
-## Вычисление и ограничения
-
-Для нечётного числа выполняется `3n + 1`, для чётного `n / 2`. Последовательный перебор пропускает чётные числа и числа вида `4n + 1`: чётное уменьшается за один шаг, а `4n + 1` при `n ≥ 1` за три шага становится `3n + 1`, что меньше исходного. Для ускорения используется sieve по 32-битным остаткам, который пропускает кандидатов, чьи траектории уже гарантированно опускаются ниже старта, и сохраняет предварительно вычисленные переходы в `sieve_cache.bin`. Единица принадлежит известному циклу. Для остальных кандидатов проверка завершается при достижении 1 или значения меньше начального. Пропущенные числа также учитываются в прогрессе календаря. После первых 10 миллиардов классических шагов алгоритм Брента проверяет нетривиальные циклы; до порога траектория проверяется только на достижение значения ниже старта или единицы. Конечная проверка не доказывает гипотезу Коллатца.
-
-Числа представлены массивом максимум из 32 64-битных слов (2048 бит); при достижении предела вычисление останавливается с `running=false`. Одна секунда вечности равна `2^128 - 1` учтённым числам; каждый следующий разряд имеет то же основание. Переполнение старших разрядов переносится дальше, а после переполнения всех восьми разрядов календарь обнуляется. Это условная шкала, не календарное время.
-
-Браузерный прогноз числа и календаря использует последний снимок и измеренную скорость: [`web/interpolation.js`](web/interpolation.js). Число обновляется по кадрам браузера, обычно около 60 раз в секунду, и представлено как `BigInt`. Это оценка, а не подтверждённое вычислителем количество: скорость меняется, запросы и обработка задерживаются, поэтому оценка может как опережать, так и отставать от фактического состояния. Отдельно показано точное число последнего снимка. Через 10 минут без нового снимка прогноз останавливается с предупреждением; повторные ответы с тем же снимком таймер не сбрасывают. При `running=false` прогноз тоже прекращается. Если оценка опередила новый снимок, она удерживается до его выравнивания, в том числе при остановке; это не подтверждённый результат. После перезапуска процесса оценка сбрасывается, поскольку восстановленное сохранение может отставать. Гарантированной погрешности нет.
-
-Фоновое изображение необязательно: чтобы подключить PNG, поместите его в `web/background.png` и задайте `--background-image: url('/background.png')` в [`web/style.css`](web/style.css). Доступны тесты `cargo test --locked` и `deno task --cwd web test`. Файл sieve-кэша пересоздаётся при отсутствии, несовпадении версии или повреждении; он не заменяет файл сохранения состояния.
-
-## Сохранение и блокировка
-
-При отсутствии `eternity_state.bin` вычисление начинается с числа 1 и нулевого календаря. При запуске существующее сохранение загружается и проверяется; если файл повреждён или недопустим, запуск останавливается, чтобы не продолжить с неверного состояния. Сохранение содержит число, позицию внутри текущей секунды вечности, календарь и накопленное время работы.
-
-Состояние записывается примерно раз в пять секунд, при переходе календаря на следующую секунду вечности, а также при остановке вычисления из-за переполнения или обнаружения цикла. Перед заменой основного файла данные полностью записываются в `eternity_state.tmp` и синхронизируются; затем временный файл переименовывается в `eternity_state.bin`. Формат сохранения версионирован, а повреждённый или недопустимый файл приводит к отказу запуска. Ошибка записи выводится в журнал. При аварии может быть потерян прогресс после последнего успешного сохранения; каталог после переименования отдельно не синхронизируется.
-
-Суммарное время измеряется монотонными часами от запуска процесса и сохраняется в `eternity_state.bin` вместе с календарём. Оно не включает время до добавления счётчика и время, когда процесс не работал. При остановке по Ctrl+C или аварии может потеряться время с последней записи, обычно около пяти секунд; долгая проверка одного числа может задержать сохранение. После обнаружения цикла сервер продолжает периодически сохранять время работы.
-
-Эксклюзивная advisory-блокировка `eternity_state.lock` удерживается весь срок работы процесса; второй сотрудничающий экземпляр с той же рабочей директорией не запускается. Она не защищает от программ, игнорирующих блокировку, и от экземпляров в разных каталогах с общим файлом состояния. Файлы состояния и базы требуют резервного копирования; SQLite и состояние вычислителя сохраняются отдельно и не образуют общую транзакцию.
-
-## События SQLite
-
-При запуске создаётся пустая таблица, если её ещё нет:
+The server creates this table when needed. Edit events directly in SQLite; no event-write API is provided.
 
 ```sql
 CREATE TABLE IF NOT EXISTS events (
@@ -111,33 +61,11 @@ CREATE TABLE IF NOT EXISTS events (
 );
 ```
 
-Пример для SQLite CLI (`sqlite3 eternity_events.sqlite3`):
+Use ISO 8601 UTC timestamps, for example `2026-12-28T16:00:00Z`.
 
-```sql
-INSERT INTO events (title, description, start_time, end_time, display_order)
-VALUES ('Начало наблюдения', 'Пример события',
-        '2026-12-28T16:00:00Z', '2026-12-28T17:00:00Z', 1);
+## Tests
 
-SELECT id, title, start_time, end_time
-FROM events ORDER BY display_order, id;
-
-UPDATE events SET end_time = '2026-12-28T18:00:00Z' WHERE id = 1;
-DELETE FROM events WHERE id = 1;
+```sh
+cargo test --locked
+deno task --cwd web test
 ```
-
-Время хранится как текст; сервер не проверяет формат и порядок дат. Используйте единообразный ISO 8601 UTC с `Z`, как в примере. API изменения событий не реализован: редактирование выполняется непосредственно в базе.
-
-## Лицензии зависимостей
-
-Для зафиксированного [`Cargo.lock`](Cargo.lock) список ниже включает прямые и транзитивные runtime/build-зависимости, proc-macro и платформенные ветви из `cargo tree --locked --target all`. Выражения приведены по метаданным Cargo; `OR` означает выбор лицензии, `AND` означает выполнение обоих условий. Фактически используемый набор зависит от целевой платформы и функций.
-
-- `MIT OR Apache-2.0`: ahash, android_system_properties, ascii, autocfg, bitflags, bumpalo, cc, cfg-if, chrono, chunked_transfer, core-foundation-sys, fallible-iterator, fallible-streaming-iterator, find-msvc-tools, fs2, futures-core, futures-task, futures-util, getrandom, hashbrown, hashlink, httpdate, iana-time-zone, iana-time-zone-haiku, itoa, js-sys, libc, log, num-traits, once_cell, pin-project-lite, pkg-config, proc-macro2, quote, rustversion, serde, serde_core, serde_derive, serde_json, shlex, smallvec, syn, tiny_http, vcpkg, version_check, wasm-bindgen, wasm-bindgen-macro, wasm-bindgen-macro-support, wasm-bindgen-shared, winapi, winapi-i686-pc-windows-gnu, winapi-x86_64-pc-windows-gnu, windows-core, windows-implement, windows-interface, windows-link, windows-result, windows-strings.
-- `MIT`: libsqlite3-sys, rusqlite, slab, tokio, zmij.
-- `(MIT OR Apache-2.0) AND Unicode-3.0`: unicode-ident.
-- `BSD-2-Clause OR Apache-2.0 OR MIT`: zerocopy, zerocopy-derive.
-- `MIT OR Apache-2.0 OR LGPL-2.1-or-later`: r-efi.
-- `Unlicense OR MIT`: memchr.
-
-Включённая через `rusqlite` с функцией `bundled` библиотека SQLite распространяется как public domain: [SQLite Copyright](https://www.sqlite.org/copyright.html). Лицензия Rust-обёртки `libsqlite3-sys` указана отдельно выше. Сам проект распространяется под `AGPL-3.0-only` (указано в [`Cargo.toml`](Cargo.toml) и [`LICENSE`](./LICENSE)); лицензии зависимостей относятся только к соответствующим компонентам.
-
-Deno используется как внешний инструмент сборки и тестирования JavaScript, а не как runtime-зависимость сайта; распространяется под MIT. Перечисленные разрешительные лицензии совместимы с распространением под AGPL-3.0 при соблюдении их условий; при распространении сохраняйте соответствующие уведомления.

@@ -8,6 +8,7 @@ license = "AGPL-3.0-only"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fs2 = "0.4"
 getrandom = "0.4"
+libc = "0.2"
 pbkdf2 = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

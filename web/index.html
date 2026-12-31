@@ -34,7 +34,8 @@
     <script type="module" src="/app.min.js"></script>
   </head>
   <body>
-      <dialog id="safety-dialog" aria-labelledby="safety-title" aria-describedby="safety-warning">
+    <div class="parallax-background" aria-hidden="true"></div>
+    <dialog id="safety-dialog" aria-labelledby="safety-title" aria-describedby="safety-warning">
       <form method="dialog" class="safety-dialog-form">
         <h2 id="safety-title">Visual effects warning</h2>
         <p id="safety-warning">Warning! This page uses rapidly changing visual elements (the checked-number counter), which may cause discomfort or seizures in people with photosensitive epilepsy.</p>
@@ -55,9 +56,12 @@
           <h1 id="title">Eternity Calendar</h1>
         <nav aria-label="Исходный код">
           <button id="counter-mode" type="button" aria-pressed="false">Быстрый счётчик</button>
-          <span id="source-unavailable" title="Адрес исходного кода не настроен">Исходный код</span>
-          <a id="source-link" hidden target="_blank" rel="noopener noreferrer">Исходный код</a>
-          <a id="repository-link" hidden target="_blank" rel="noopener noreferrer">Исходный код backend</a>
+          <span class="source-links">
+            <span id="source-unavailable" title="Адрес исходного кода не настроен">Исходный код</span>
+            <a id="source-link" hidden target="_blank" rel="noopener noreferrer">Исходный код</a>
+            <a id="repository-link" hidden target="_blank" rel="noopener noreferrer">Исходный код backend</a>
+            <a href="/javascript.html" data-jslicense="1">JS license</a>
+          </span>
         </nav>
       </header>
       <main id="top">
@@ -117,7 +121,6 @@
           <div id="comments-list" aria-live="polite"><p class="empty">Загружаем комментарии…</p></div>
         </section>
   </main>
-  <footer><a href="/javascript.html" data-jslicense="1">JavaScript license information</a></footer>
 </div>
     <dialog id="event-dialog" aria-labelledby="dialog-title"
       aria-describedby="dialog-description">

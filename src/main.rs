@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
@@ -617,7 +618,7 @@ fn read_state(mut file: impl Read, size: u64) -> io::Result<SavedState> {
     Ok((cal, iter, BigUint { limbs, len }, uptime))
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
     instance_id: String,
     sequence: u64,
@@ -626,6 +627,12 @@ struct Snapshot {
     progress: String,
     speed: f64,
     running: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CheckerUpdate {
+    snapshot: Snapshot,
+    uptime_nanos: u128,
 }
 
 impl Snapshot {
@@ -1034,7 +1041,45 @@ fn serve(
     comments_db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     uptime: Arc<Uptime>,
 ) {
-    for mut request in server.incoming_requests() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+    let acceptor = std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            if sender.send(request).is_err() {
+                break;
+            }
+        }
+    });
+    let requests = Arc::new(std::sync::Mutex::new(receiver));
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(4, 32);
+    let mut threads = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let requests = Arc::clone(&requests);
+        let snapshot = Arc::clone(&snapshot);
+        let db = Arc::clone(&db);
+        let comments_db = Arc::clone(&comments_db);
+        let uptime = Arc::clone(&uptime);
+        threads.push(std::thread::spawn(move || loop {
+            let request = requests.lock().unwrap().recv();
+            let Ok(request) = request else { break };
+            handle_request(request, &snapshot, &db, &comments_db, &uptime);
+        }));
+    }
+    for thread in threads {
+        let _ = thread.join();
+    }
+    let _ = acceptor.join();
+}
+
+fn handle_request(
+    mut request: tiny_http::Request,
+    snapshot: &Arc<RwLock<Snapshot>>,
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    comments_db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    uptime: &Uptime,
+) {
         let method = request.method().clone();
         let url = request.url().to_string();
         let account = session_account(&comments_db, request.headers())
@@ -1548,10 +1593,45 @@ fn serve(
             outgoing
         };
         let _ = request.respond(outgoing);
+}
+
+fn send_checker_update(stream: &mut TcpStream, snapshot: &Snapshot, uptime_nanos: u128) -> io::Result<()> {
+    let payload = serde_json::to_vec(&CheckerUpdate {
+        snapshot: snapshot.clone(),
+        uptime_nanos,
+    })
+    .map_err(io::Error::other)?;
+    let length = u32::try_from(payload.len()).map_err(io::Error::other)?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()
+}
+
+fn read_checker_update(stream: &mut TcpStream) -> io::Result<CheckerUpdate> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > 64 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "checker update too large"));
     }
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload)?;
+    serde_json::from_slice(&payload).map_err(io::Error::other)
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--checker")
+        && let Some(address) = std::env::args().nth(2)
+    {
+        checker_process(&address);
+        return;
+    }
+
+    http_process();
+}
+
+fn checker_process(address: &str) {
+    pin_checker_to_cpu();
     let started = Instant::now();
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -1562,41 +1642,6 @@ fn main() {
         .expect("Cannot open state lock");
     lock.try_lock_exclusive()
         .expect("Another process owns the state file");
-    let db_path =
-        std::env::var("DATABASE_PATH").unwrap_or_else(|_| "eternity_events.sqlite3".into());
-    init_db(&db_path).expect("Cannot initialize SQLite database");
-    let db = Arc::new(std::sync::Mutex::new(
-        rusqlite::Connection::open(&db_path).expect("Cannot open SQLite database"),
-    ));
-    let comments_path = std::env::var("COMMENTS_DATABASE_PATH")
-        .unwrap_or_else(|_| "eternity_comments.sqlite3".into());
-    let comments_connection =
-        rusqlite::Connection::open(&comments_path).expect("Cannot open comments SQLite database");
-    comments_connection.execute_batch("CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, parent_id TEXT, nickname TEXT NOT NULL, message TEXT NOT NULL, eternity_date TEXT NOT NULL, utc_date TEXT NOT NULL); CREATE TABLE IF NOT EXISTS comment_votes (comment_id TEXT NOT NULL, voter_key TEXT NOT NULL, direction INTEGER NOT NULL CHECK(direction IN (-1, 1)), PRIMARY KEY(comment_id, voter_key), FOREIGN KEY(comment_id) REFERENCES comments(id));")
-        .expect("Cannot initialize comments SQLite database");
-    let has_owner = {
-        let mut stmt = comments_connection
-            .prepare("PRAGMA table_info(comments)")
-            .unwrap();
-        stmt.query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|name| name == "owner_account_id")
-    };
-    if !has_owner {
-        comments_connection
-            .execute(
-                "ALTER TABLE comments ADD COLUMN owner_account_id INTEGER",
-                [],
-            )
-            .expect("Cannot migrate comments table");
-    }
-    comments_connection.execute_batch("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, nickname TEXT NOT NULL COLLATE NOCASE UNIQUE, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS account_sessions (token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS guest_comments (ip TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS guest_comments_ip_time ON guest_comments(ip, created_at); CREATE TABLE IF NOT EXISTS account_attempts (ip TEXT NOT NULL, attempted_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS account_attempts_ip_time ON account_attempts(ip, attempted_at); DELETE FROM guest_comments WHERE created_at < unixepoch() - 3600; DELETE FROM account_attempts WHERE attempted_at < unixepoch() - 3600;")
-        .expect("Cannot initialize account tables");
-    let comments_db = Arc::new(std::sync::Mutex::new(comments_connection));
-    let address = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let server =
-        Server::http(&address).unwrap_or_else(|e| panic!("Cannot listen on {address}: {e}"));
     let (mut cal, mut start_iter, mut current, previous_nanos) =
         match load_state().expect("Cannot safely load saved state") {
             Some(state) => {
@@ -1612,15 +1657,23 @@ fn main() {
             }
         };
 
+    let mut updates = loop {
+        match TcpStream::connect(address) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                eprintln!("[ERROR] Connecting to HTTP process: {error}");
+                std::process::exit(1);
+            }
+        }
+    };
+
     let uptime = Arc::new(Uptime {
         previous_nanos,
         started,
     });
     let snapshot = Arc::new(RwLock::new(Snapshot::new(&cal, start_iter, &current)));
-    let server_snapshot = Arc::clone(&snapshot);
-    let server_uptime = Arc::clone(&uptime);
-    std::thread::spawn(move || serve(server, server_snapshot, db, comments_db, server_uptime));
-    println!("[INFO] HTTP: http://{address}");
+    send_checker_update(&mut updates, &snapshot.read().unwrap(), uptime.nanos().unwrap())
+        .expect("Cannot publish initial checker state");
 
     let mut checkpoint = BigUint::from_u128(1);
     let mut hare = BigUint::from_u128(1);
@@ -1653,6 +1706,10 @@ fn main() {
                     speed * 1_000_000.0,
                     true,
                 );
+                if let Err(error) = send_checker_update(&mut updates, &snapshot.read().unwrap(), uptime.nanos().unwrap()) {
+                    eprintln!("[ERROR] Publishing checker state: {error}");
+                    break;
+                }
                 last_frame = now;
                 checks_since_frame = 0;
             }
@@ -1691,6 +1748,7 @@ fn main() {
                     .write()
                     .unwrap()
                     .update(&cal, start_iter, &current, 0.0, false);
+                let _ = send_checker_update(&mut updates, &snapshot.read().unwrap(), uptime.nanos().unwrap());
                 println!(
                     "\n[STOP] NUMBER SIZE LIMIT EXCEEDED ({} BITS): {}",
                     MAX_LIMBS * 64,
@@ -1707,6 +1765,7 @@ fn main() {
                     .write()
                     .unwrap()
                     .update(&cal, start_iter, &current, 0.0, false);
+                let _ = send_checker_update(&mut updates, &snapshot.read().unwrap(), uptime.nanos().unwrap());
                 println!(
                     "\n[STOP] COUNTEREXAMPLE FOUND (NONTRIVIAL CYCLE): {}",
                     current.display()
@@ -1721,4 +1780,91 @@ fn main() {
             eprintln!("[ERROR] Saving state: {e}");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_checker_to_cpu() {
+    unsafe {
+        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed) != 0 {
+            eprintln!("[WARN] Cannot read CPU affinity; checker may use any available CPU");
+            return;
+        }
+        let cpu = (0..libc::CPU_SETSIZE as usize).find(|&cpu| libc::CPU_ISSET(cpu, &allowed));
+        let Some(cpu) = cpu else {
+            eprintln!("[WARN] No allowed CPU found for checker affinity");
+            return;
+        };
+        let mut selected: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut selected);
+        libc::CPU_SET(cpu, &mut selected);
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &selected) != 0 {
+            eprintln!("[WARN] Cannot pin checker to CPU {cpu}");
+        } else {
+            eprintln!("[INFO] Checker pinned to CPU {cpu}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_checker_to_cpu() {}
+
+fn http_process() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Cannot open checker IPC listener");
+    let ipc_address = listener.local_addr().unwrap().to_string();
+    let mut child = std::process::Command::new(std::env::current_exe().expect("Cannot locate executable"))
+        .arg("--checker")
+        .arg(&ipc_address)
+        .spawn()
+        .expect("Cannot start checker process");
+    let (mut stream, _) = listener.accept().expect("Checker did not connect");
+    let initial = read_checker_update(&mut stream).expect("Cannot receive checker startup state");
+    let started = Instant::now();
+    let uptime = Arc::new(Uptime {
+        previous_nanos: initial.uptime_nanos,
+        started,
+    });
+    let snapshot = Arc::new(RwLock::new(initial.snapshot));
+    let receiver_snapshot = Arc::clone(&snapshot);
+    std::thread::spawn(move || loop {
+        match read_checker_update(&mut stream) {
+            Ok(update) => *receiver_snapshot.write().unwrap() = update.snapshot,
+            Err(error) => {
+                eprintln!("[ERROR] Checker IPC closed: {error}");
+                break;
+            }
+        }
+    });
+
+    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "eternity_events.sqlite3".into());
+    init_db(&db_path).expect("Cannot initialize SQLite database");
+    let db = Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open(&db_path).expect("Cannot open SQLite database"),
+    ));
+    let comments_path = std::env::var("COMMENTS_DATABASE_PATH")
+        .unwrap_or_else(|_| "eternity_comments.sqlite3".into());
+    let comments_connection = rusqlite::Connection::open(&comments_path)
+        .expect("Cannot open comments SQLite database");
+    comments_connection.execute_batch("CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, parent_id TEXT, nickname TEXT NOT NULL, message TEXT NOT NULL, eternity_date TEXT NOT NULL, utc_date TEXT NOT NULL); CREATE TABLE IF NOT EXISTS comment_votes (comment_id TEXT NOT NULL, voter_key TEXT NOT NULL, direction INTEGER NOT NULL CHECK(direction IN (-1, 1)), PRIMARY KEY(comment_id, voter_key), FOREIGN KEY(comment_id) REFERENCES comments(id));")
+        .expect("Cannot initialize comments SQLite database");
+    let has_owner = {
+        let mut stmt = comments_connection.prepare("PRAGMA table_info(comments)").unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|name| name == "owner_account_id")
+    };
+    if !has_owner {
+        comments_connection
+            .execute("ALTER TABLE comments ADD COLUMN owner_account_id INTEGER", [])
+            .expect("Cannot migrate comments table");
+    }
+    comments_connection.execute_batch("CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, nickname TEXT NOT NULL COLLATE NOCASE UNIQUE, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL); CREATE TABLE IF NOT EXISTS account_sessions (token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS guest_comments (ip TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS guest_comments_ip_time ON guest_comments(ip, created_at); CREATE TABLE IF NOT EXISTS account_attempts (ip TEXT NOT NULL, attempted_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS account_attempts_ip_time ON account_attempts(ip, attempted_at); DELETE FROM guest_comments WHERE created_at < unixepoch() - 3600; DELETE FROM account_attempts WHERE attempted_at < unixepoch() - 3600;")
+        .expect("Cannot initialize account tables");
+    let comments_db = Arc::new(std::sync::Mutex::new(comments_connection));
+    let address = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let server = Server::http(&address).unwrap_or_else(|e| panic!("Cannot listen on {address}: {e}"));
+    println!("[INFO] HTTP: http://{address}");
+    serve(server, snapshot, db, comments_db, uptime);
+    let _ = child.wait();
 }

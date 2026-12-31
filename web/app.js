@@ -657,6 +657,15 @@ poll(updateState, 1000);
 poll(updateEvents, 30000);
 poll(updateComments, 30000);
 updateConfig();
+const parallaxBackground = document.querySelector(".parallax-background");
+let parallaxFrame = 0;
+window.addEventListener("scroll", () => {
+  if (parallaxFrame) return;
+  parallaxFrame = requestAnimationFrame(() => {
+    parallaxBackground.style.backgroundPositionY = `${-window.scrollY / 16}px`;
+    parallaxFrame = 0;
+  });
+}, { passive: true });
 function animate() {
   render();
   requestAnimationFrame(animate);

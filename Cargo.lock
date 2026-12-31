@@ -133,6 +133,7 @@ dependencies = [
  "chrono",
  "fs2",
  "getrandom",
+ "libc",
  "pbkdf2",
  "rusqlite",
  "serde",
