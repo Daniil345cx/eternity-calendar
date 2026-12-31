@@ -614,8 +614,7 @@ function render() {
     $("uptime").textContent = formatUptime(uptime, language);
   }
   const result = synchronizer.value(performance.now());
-  for (let i = 0; i < 6; i++) cells[i].textContent = format(result.calendar[i]);
-  cells[6].textContent = format(result.calendar[6] + result.calendar[7] * RADIX);
+  for (let i = 0; i < 7; i++) cells[i].textContent = format(result.calendar[i]);
   $("current-number").textContent = format(result.current);
   $("status").classList.toggle(
     "offline",
@@ -641,7 +640,7 @@ function validState(data) {
     data.instance_id.length > 0 && Number.isSafeInteger(data.sequence) &&
     data.sequence >= 0 &&
     decimal(data.current_number) && Array.isArray(data.calendar) &&
-    data.calendar.length === 8 &&
+    data.calendar.length === 7 &&
     data.calendar.every((x) => decimal(x) && BigInt(x) < RADIX) &&
     decimal(data.progress) && BigInt(data.progress) < RADIX &&
     typeof data.speed === "number" && Number.isFinite(data.speed) &&

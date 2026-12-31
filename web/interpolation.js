@@ -54,7 +54,7 @@ export function interpolate(state, elapsedMs) {
   return { calendar, progress, current };
 }
 
-const CYCLE = RADIX ** 9n;
+const CYCLE = RADIX ** 8n;
 function position(result) {
   return result.calendar.reduceRight(
         (total, digit) => total * RADIX + digit,

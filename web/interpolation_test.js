@@ -16,7 +16,7 @@ function equal(actual, expected) {
 function state(overrides = {}) {
   return {
     current_number: "0",
-    calendar: Array(8).fill("0"),
+    calendar: Array(7).fill("0"),
     progress: "0",
     speed: 10,
     running: true,
@@ -52,36 +52,35 @@ Deno.test("carries at u128 MAX through calendar digits", () => {
         "0",
         "0",
         "0",
-        "0",
       ],
       speed: 1,
     }),
     1000,
   );
   equal(result.progress, 0n);
-  equal(result.calendar.join(","), "0,0,1,0,0,0,0,0");
+  equal(result.calendar.join(","), "0,0,1,0,0,0,0");
 });
 Deno.test("carries through the full calendar range", () => {
   const result = interpolate(
     state({
       progress: String(RADIX - 1n),
-      calendar: [...Array(7).fill(String(RADIX - 1n)), "4"],
+      calendar: Array(7).fill(String(RADIX - 1n)),
       speed: 1,
     }),
     1000,
   );
-  equal(result.calendar.join(","), "0,0,0,0,0,0,0,5");
+  equal(result.calendar.join(","), "0,0,0,0,0,0,0");
 });
-Deno.test("wraps the full 1024-bit calendar", () => {
+Deno.test("wraps the full 896-bit calendar", () => {
   const result = interpolate(
     state({
       progress: String(RADIX - 1n),
-      calendar: Array(8).fill(String(RADIX - 1n)),
+      calendar: Array(7).fill(String(RADIX - 1n)),
       speed: 1,
     }),
     1000,
   );
-  equal(result.calendar.join(","), "0,0,0,0,0,0,0,0");
+  equal(result.calendar.join(","), "0,0,0,0,0,0,0");
 });
 Deno.test("paused state does not advance and elapsed time is bounded", () => {
   equal(interpolate(state({ running: false }), 1000).progress, 0n);
@@ -195,7 +194,7 @@ Deno.test("rejected snapshots leave auxiliary displays unchanged", async () => {
 });
 Deno.test("prediction is retained across the full calendar wrap", () => {
   const sync = createSynchronizer();
-  const digits = Array(8).fill(String(RADIX - 1n));
+  const digits = Array(7).fill(String(RADIX - 1n));
   sync.accept(
     state({
       instance_id: "a",
@@ -216,6 +215,6 @@ Deno.test("prediction is retained across the full calendar wrap", () => {
     }),
     1000,
   );
-  equal(sync.value(1000).calendar.join(","), "0,0,0,0,0,0,0,0");
+  equal(sync.value(1000).calendar.join(","), "0,0,0,0,0,0,0");
   equal(sync.value(1000).progress, 0n);
 });

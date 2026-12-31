@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::collatz::{ArithmeticError, BigUint, BigUintN};
+use crate::collatz::{ArithmeticError, BigUint, BigUintN, CALENDAR_DIGITS};
 use std::sync::OnceLock;
 
 const MODULUS: u64 = 802_241_960_520;
@@ -147,7 +147,7 @@ impl ErdosStraussEngine {
 
     pub(super) fn process_batch(
         &mut self,
-        cal: &mut [u128; 8],
+        cal: &mut [u128; CALENDAR_DIGITS],
         iter: &mut u128,
         current: &mut BigUint,
     ) -> Result<Option<(u128, bool)>, ArithmeticError> {
@@ -185,7 +185,7 @@ impl ErdosStraussEngine {
 
     fn process_batch_inner(
         &mut self,
-        cal: &mut [u128; 8],
+        cal: &mut [u128; CALENDAR_DIGITS],
         iter: &mut u128,
         current: &mut BigUint,
     ) -> Result<Option<(u128, bool)>, ArithmeticError> {
@@ -283,7 +283,7 @@ impl ErdosStraussEngine {
     }
 }
 
-fn advance_calendar_if_needed(cal: &mut [u128; 8], iter: &mut u128) -> bool {
+fn advance_calendar_if_needed(cal: &mut [u128; CALENDAR_DIGITS], iter: &mut u128) -> bool {
     if *iter != u128::MAX {
         return false;
     }
@@ -944,7 +944,7 @@ mod tests {
         let before = current;
         let residue = engine.residue;
         let index = engine.index;
-        let mut cal = [7; 8];
+        let mut cal = [7; CALENDAR_DIGITS];
         let mut iter = 42;
         assert_eq!(
             engine.process_batch(&mut cal, &mut iter, &mut current),
@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(engine.number, EsBigUint::from_shared(&before).unwrap());
         assert_eq!(engine.residue, residue);
         assert_eq!(engine.index, index);
-        assert_eq!(cal, [7; 8]);
+        assert_eq!(cal, [7; CALENDAR_DIGITS]);
         assert_eq!(iter, 42);
     }
 
@@ -1012,7 +1012,7 @@ mod tests {
         }
         let mut engine = ErdosStraussEngine::new(&BigUint::from_u128(1));
         let mut current = BigUint::from_u128(1);
-        let mut cal = [0; 8];
+        let mut cal = [0; CALENDAR_DIGITS];
         let mut iter = u128::MAX - 1;
         engine
             .process_batch(&mut cal, &mut iter, &mut current)
@@ -1069,7 +1069,7 @@ mod tests {
     fn cursor_saved_start_processes_without_index_overrun() {
         let mut current = BigUint::from_u128(6_418_668_908_089);
         let mut engine = ErdosStraussEngine::new(&current);
-        let mut cal = [0; 8];
+        let mut cal = [0; CALENDAR_DIGITS];
         let mut iter = 0;
         for _ in 0..3 {
             assert!(
@@ -1105,7 +1105,7 @@ mod tests {
     #[test]
     fn batch_advances_and_ticks_calendar() {
         let mut engine = ErdosStraussEngine::new(&BigUint::from_u128(1));
-        let mut cal = [0; 8];
+        let mut cal = [0; CALENDAR_DIGITS];
         let mut iter = 0;
         let mut current = BigUint::from_u128(1);
         let result = engine
@@ -1210,7 +1210,7 @@ mod tests {
     fn benchmark_saved_start() {
         let mut current = BigUint::from_u128(6_418_668_908_089);
         let mut engine = ErdosStraussEngine::new(&current);
-        let mut calendar = [0; 8];
+        let mut calendar = [0; CALENDAR_DIGITS];
         let mut iter = 0;
         let start = std::time::Instant::now();
         let mut processed = 0u128;
@@ -1249,7 +1249,7 @@ mod tests {
         let mut current = BigUint::from_u128(start_number as u128);
         let mut engine = ErdosStraussEngine::new(&current);
         let mut samples = Vec::new();
-        let mut cal = [0; 8];
+        let mut cal = [0; CALENDAR_DIGITS];
         let mut iter = 0;
         while samples.len() < 5000 {
             let value = engine.next_residue;

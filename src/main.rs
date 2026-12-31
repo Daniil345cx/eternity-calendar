@@ -24,8 +24,8 @@ use subtle::ConstantTimeEq;
 mod collatz;
 mod erdos_strauss;
 use collatz::{
-    ArithmeticError, BigUint, CYCLE_DETECTION_AFTER, MAX_LIMBS, SIEVE_SIZE, SieveCursor,
-    collatz_converges_interruptible,
+    ArithmeticError, BigUint, CALENDAR_DIGITS, CYCLE_DETECTION_AFTER, MAX_LIMBS, SIEVE_SIZE,
+    SieveCursor, collatz_converges_interruptible,
 };
 
 struct CollatzEngine {
@@ -53,10 +53,10 @@ impl Engine {
     #[inline(always)]
     fn process_batch(
         &mut self,
-        cal: &mut [u128; 8],
+        cal: &mut [u128; CALENDAR_DIGITS],
         iter: &mut u128,
         current: &mut BigUint,
-        checkpoint: &mut impl FnMut() -> bool,
+        checkpoint: &mut impl FnMut(&BigUint) -> bool,
     ) -> Result<Option<(u128, bool)>, ArithmeticError> {
         match self {
             Self::Collatz(engine) => {
@@ -67,7 +67,7 @@ impl Engine {
                         &mut engine.checkpoint,
                         &mut engine.hare,
                         CYCLE_DETECTION_AFTER,
-                        &mut *checkpoint,
+                        || checkpoint(number),
                     )
                 })
             }
@@ -85,7 +85,7 @@ use collatz::{
 const STATE_FILE: &str = "eternity_state.bin";
 const TEMP_FILE: &str = "eternity_state.tmp";
 const STATE_MARKER: [u8; 16] = [0xff; 16];
-const STATE_VERSION: u8 = 2;
+const STATE_VERSION: u8 = 3;
 static COMMENT_ID: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -139,7 +139,7 @@ impl Uptime {
     }
 }
 
-type SavedState = ([u128; 8], u128, BigUint, u128);
+type SavedState = ([u128; CALENDAR_DIGITS], u128, BigUint, u128);
 
 fn number_delta_u128(current: &BigUint, previous: &BigUint) -> u128 {
     let mut borrow = 0u128;
@@ -183,7 +183,7 @@ mod tests {
             comments.execute("INSERT INTO accounts VALUES (1, 'alice')", []).unwrap();
             comments.execute("INSERT INTO account_sessions VALUES (?1, 1, ?2)", rusqlite::params![hash, chrono::Utc::now().timestamp() + 60]).unwrap();
             let state = ServerState {
-                snapshot: Arc::new(RwLock::new(Snapshot::new(&[0; 8], 0, &BigUint::from_u128(1)))),
+                snapshot: Arc::new(RwLock::new(Snapshot::new(&[0; CALENDAR_DIGITS], 0, &BigUint::from_u128(1)))),
                 db: Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
                 comments_db: Arc::new(std::sync::Mutex::new(comments)),
                 uptime: Arc::new(Uptime { previous_nanos: 0, started: Instant::now() }),
@@ -294,7 +294,7 @@ mod tests {
             rusqlite::Connection::open_in_memory().unwrap(),
         ));
         let snapshot = Arc::new(RwLock::new(Snapshot::new(
-            &[0; 8],
+            &[0; CALENDAR_DIGITS],
             0,
             &BigUint::from_u128(1),
         )));
@@ -347,7 +347,7 @@ mod tests {
             rusqlite::Connection::open_in_memory().unwrap(),
         ));
         let snapshot = Arc::new(RwLock::new(Snapshot::new(
-            &[0; 8],
+            &[0; CALENDAR_DIGITS],
             0,
             &BigUint::from_u128(1),
         )));
@@ -597,7 +597,7 @@ mod tests {
         const TEST_BITS: usize = 32;
         let candidates = sieve_candidates();
         for index in (0..candidates.len()).step_by(4093) {
-            let residue = candidates.residues[index] as usize;
+            let residue = candidates.residue(index) as usize;
             let (odd_steps, value) = candidates.precomputed(index);
             let multiplier = POW3[odd_steps as usize];
             for quotient in [0u128, 1, 7, u64::MAX as u128] {
@@ -635,23 +635,23 @@ mod tests {
 
     #[test]
     fn calendar_carry() {
-        let mut cal = [0; 8];
+        let mut cal = [0; CALENDAR_DIGITS];
         cal[0] = u128::MAX - 1;
         advance_calendar(&mut cal);
         assert_eq!(cal[0], 0);
         assert_eq!(cal[1], 1);
-        let mut full = [u128::MAX - 1; 8];
-        full[7] = 4;
+        let mut full = [u128::MAX - 1; CALENDAR_DIGITS];
+        full[6] = 4;
         advance_calendar(&mut full);
-        assert_eq!(full, [0, 0, 0, 0, 0, 0, 0, 5]);
-        let mut full = [u128::MAX - 1; 8];
+        assert_eq!(full, [0, 0, 0, 0, 0, 0, 5]);
+        let mut full = [u128::MAX - 1; CALENDAR_DIGITS];
         advance_calendar(&mut full);
-        assert_eq!(full, [0; 8]);
+        assert_eq!(full, [0; CALENDAR_DIGITS]);
     }
 
     #[test]
     fn versioned_state_round_trip_and_validation() {
-        let cal = [1, 2, 3, 4, 5, 6, 7, u128::MAX - 1];
+        let cal = [1, 2, 3, 4, 5, 6, 7];
         let current = BigUint::from_limbs(&[0, 3]);
         let mut bytes = Vec::new();
         write_state(&mut bytes, &cal, 17, &current, u128::MAX - 1).unwrap();
@@ -691,7 +691,7 @@ mod tests {
     fn batches_match_sequential_reference_at_boundaries() {
         for start in [1, 2, 3, 4, u128::MAX - 3, u128::MAX - 1, u128::MAX] {
             for initial_iter in [0, u128::MAX - 3, u128::MAX - 2, u128::MAX - 1] {
-                let mut cal = [u128::MAX - 1; 8];
+                let mut cal = [u128::MAX - 1; CALENDAR_DIGITS];
                 let mut iter = initial_iter;
                 let mut current = BigUint::from_u128(start);
                 let mut reference = BigUint::from_limbs(current.as_slice());
@@ -751,8 +751,8 @@ mod tests {
 
     #[test]
     fn residue_sieve_only_skips_proven_classes() {
-        let candidates = sieve_candidates();
         let mut uncovered = 0;
+        let mut cursor = SieveCursor::new(0);
         for residue in 0..SIEVE_SIZE {
             if residue & 3 != 3 {
                 continue;
@@ -774,11 +774,10 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(
-                candidates.residues.binary_search(&(residue as u32)).is_ok(),
-                !covered,
-                "residue={residue}"
-            );
+            assert_eq!(cursor.distance(residue) == 0, !covered, "residue={residue}");
+            if cursor.distance(residue) == 0 {
+                cursor.advance();
+            }
             uncovered += usize::from(!covered);
         }
         assert!(uncovered < SIEVE_SIZE / 8);
@@ -802,8 +801,9 @@ mod tests {
         let valid_cache = fs::read(&path).unwrap();
         for index in [0, candidates.len() / 2, candidates.len() - 1] {
             let mut missing_entry = valid_cache.clone();
-            let start = SIEVE_CACHE_HEADER_SIZE as usize + index * 12;
-            missing_entry.drain(start..start + 12);
+            let anchor_bytes = candidates.anchors.len() * 4;
+            let start = SIEVE_CACHE_HEADER_SIZE as usize + anchor_bytes + index * 10;
+            missing_entry.drain(start..start + 10);
             missing_entry[16..24].copy_from_slice(&((candidates.len() - 1) as u64).to_le_bytes());
             fs::write(&path, missing_entry).unwrap();
             assert!(load_sieve_cache(&path, 8).is_none(), "index={index}");
@@ -828,14 +828,28 @@ mod tests {
     }
 
     #[test]
+    fn full_size_sieve_cache_loads_when_present() {
+        let path = Path::new("sieve_cache.bin");
+        if path.exists() {
+            let candidates = load_sieve_cache(path, SIEVE_BITS)
+                .expect("generated full-size sieve cache must validate");
+            assert!(candidates.len() > 0);
+        }
+    }
+
+    #[test]
     fn candidate_cursor_matches_candidate_distances() {
         let candidates = sieve_candidates();
         for index in 0..candidates.len() {
-            let residue = candidates.residues[index] as usize;
-            let mut cursor = SieveCursor { candidates, index };
+            let residue = candidates.residue(index) as usize;
+            let mut cursor = SieveCursor {
+                candidates,
+                index,
+                residue: candidates.residue(index),
+            };
             assert_eq!(cursor.distance(residue), 0);
             cursor.advance();
-            let next_residue = candidates.residues[cursor.index] as usize;
+            let next_residue = candidates.residue(cursor.index) as usize;
             let expected = (next_residue + SIEVE_SIZE - residue) & (SIEVE_SIZE - 1);
             assert_eq!(cursor.distance(next_residue), 0);
             assert_eq!(expected > 0, candidates.len() > 1);
@@ -845,7 +859,7 @@ mod tests {
     #[test]
     fn interrupted_states_resume_and_counterexample_is_not_counted() {
         for start in 1..=12 {
-            let mut cal = [0; 8];
+            let mut cal = [0; CALENDAR_DIGITS];
             let mut iter = u128::MAX - 2;
             let mut current = BigUint::from_u128(start);
             let mut bytes = Vec::new();
@@ -887,7 +901,7 @@ mod tests {
 
     #[test]
     fn fixed_capacity_overflow_does_not_advance_batch() {
-        let mut cal = [0; 8];
+        let mut cal = [0; CALENDAR_DIGITS];
         let mut iter = 7;
         let mut current = BigUint::from_limbs(&[u64::MAX; MAX_LIMBS]);
         let mut sieve = SieveCursor::new(current.limbs[0] as usize & (SIEVE_SIZE - 1));
@@ -898,7 +912,7 @@ mod tests {
         assert_eq!(result, Err(ArithmeticError::Overflow));
         assert_eq!(current, before);
         assert_eq!(iter, 7);
-        assert_eq!(cal, [0; 8]);
+        assert_eq!(cal, [0; CALENDAR_DIGITS]);
     }
 
     #[test]
@@ -922,7 +936,7 @@ mod tests {
             )
             .unwrap();
         let shared = Arc::new(RwLock::new(Snapshot::new(
-            &[0; 8],
+            &[0; CALENDAR_DIGITS],
             0,
             &BigUint::from_u128(1),
         )));
@@ -939,7 +953,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["current_number"], "1");
         assert_eq!(value["total_uptime_seconds"], "9007199254740993");
-        assert_eq!(value["calendar"].as_array().unwrap().len(), 8);
+        assert_eq!(value["calendar"].as_array().unwrap().len(), CALENDAR_DIGITS);
         assert!(value["unix_seconds"].is_number());
         assert!(value["utc"].as_str().unwrap().ends_with('Z'));
         let (_, _, body) = response("/api/events", &shared, &conn, &comments, &uptime);
@@ -966,7 +980,7 @@ mod tests {
                 .checked_sub(Duration::from_millis(1500))
                 .unwrap_or_else(Instant::now),
         };
-        let cal = [3; 8];
+        let cal = [3; CALENDAR_DIGITS];
         let current = BigUint::from_u128(42);
         save_state_to(&path, &temp, &cal, 7, &current, &uptime).unwrap();
         let bytes = fs::read(&path).unwrap();
@@ -991,7 +1005,14 @@ mod tests {
     #[test]
     fn state_checksum_and_legacy_compatibility() {
         let mut bytes = Vec::new();
-        write_state(&mut bytes, &[3; 8], 7, &BigUint::from_u128(42), 123).unwrap();
+        write_state(
+            &mut bytes,
+            &[3; CALENDAR_DIGITS],
+            7,
+            &BigUint::from_u128(42),
+            123,
+        )
+        .unwrap();
         assert!(read_state(&bytes[..], bytes.len() as u64).is_ok());
         let mut corrupt = bytes.clone();
         corrupt[20] ^= 1;
@@ -1005,10 +1026,18 @@ mod tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 1;
         assert!(read_state(&corrupt[..], corrupt.len() as u64).is_err());
-        bytes.truncate(bytes.len() - 32);
-        bytes[16] = 1;
-        let state = read_state(&bytes[..], bytes.len() as u64).unwrap();
-        assert_eq!(state.0, [3; 8]);
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&STATE_MARKER);
+        legacy.push(1);
+        for value in [3u128; 8] {
+            legacy.extend_from_slice(&value.to_le_bytes());
+        }
+        legacy.extend_from_slice(&7u128.to_le_bytes());
+        legacy.extend_from_slice(&1u64.to_le_bytes());
+        legacy.extend_from_slice(&42u64.to_le_bytes());
+        legacy.extend_from_slice(&123u128.to_le_bytes());
+        let state = read_state(&legacy[..], legacy.len() as u64).unwrap();
+        assert_eq!(state.0, [3; CALENDAR_DIGITS]);
         assert_eq!(state.1, 7);
         assert_eq!(state.2, BigUint::from_u128(42));
     }
@@ -1026,7 +1055,17 @@ mod tests {
             previous_nanos: 0,
             started: Instant::now(),
         };
-        assert!(save_state_to(&path, &temp, &[0; 8], 0, &BigUint::from_u128(1), &uptime).is_err());
+        assert!(
+            save_state_to(
+                &path,
+                &temp,
+                &[0; CALENDAR_DIGITS],
+                0,
+                &BigUint::from_u128(1),
+                &uptime
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), b"existing state");
         fs::remove_file(path).unwrap();
     }
@@ -1036,7 +1075,7 @@ mod tests {
 fn save_state_at(
     state_file: &str,
     temp_file: &str,
-    cal: &[u128; 8],
+    cal: &[u128; CALENDAR_DIGITS],
     iter: u128,
     current: &BigUint,
     uptime: &Uptime,
@@ -1054,7 +1093,7 @@ fn save_state_at(
 fn save_state_to(
     path: &Path,
     temp: &Path,
-    cal: &[u128; 8],
+    cal: &[u128; CALENDAR_DIGITS],
     iter: u128,
     current: &BigUint,
     uptime: &Uptime,
@@ -1083,7 +1122,7 @@ fn save_state_to(
 
 fn write_state(
     mut file: impl Write,
-    cal: &[u128; 8],
+    cal: &[u128; CALENDAR_DIGITS],
     iter: u128,
     current: &BigUint,
     uptime_nanos: u128,
@@ -1136,6 +1175,13 @@ fn read_state(file: impl Read, size: u64) -> io::Result<SavedState> {
     }
     let payload_len = match bytes[16] {
         1 => bytes.len(),
+        2 if bytes.len() >= 32 => {
+            let payload_len = bytes.len() - 32;
+            if Sha256::digest(&bytes[..payload_len]).as_slice() != &bytes[payload_len..] {
+                return Err(invalid());
+            }
+            payload_len
+        }
         STATE_VERSION if bytes.len() >= 32 => {
             let payload_len = bytes.len() - 32;
             if Sha256::digest(&bytes[..payload_len]).as_slice() != &bytes[payload_len..] {
@@ -1156,11 +1202,16 @@ fn read_state(file: impl Read, size: u64) -> io::Result<SavedState> {
     }
     let mut version = [0u8; 1];
     file.read_exact(&mut version)?;
-    if version[0] != 1 && version[0] != STATE_VERSION {
+    if !matches!(version[0], 1 | 2 | STATE_VERSION) {
         return Err(invalid());
     }
-    let mut cal = [0u128; 8];
-    for item in &mut cal {
+    let calendar_digits = if version[0] == STATE_VERSION {
+        CALENDAR_DIGITS
+    } else {
+        8
+    };
+    let mut stored_cal = [0u128; 8];
+    for item in &mut stored_cal[..calendar_digits] {
         file.read_exact(&mut buf16)?;
         *item = u128::from_le_bytes(buf16);
         if *item > u128::MAX - 1 {
@@ -1178,7 +1229,7 @@ fn read_state(file: impl Read, size: u64) -> io::Result<SavedState> {
     }
 
     let remaining = size
-        .checked_sub(17 + 8 * 16 + 24 + 16)
+        .checked_sub(17 + calendar_digits as u64 * 16 + 24 + 16)
         .ok_or_else(invalid)?;
     if remaining != len.checked_mul(8).ok_or_else(invalid)? || iter == u128::MAX {
         return Err(invalid());
@@ -1199,6 +1250,8 @@ fn read_state(file: impl Read, size: u64) -> io::Result<SavedState> {
     }
     file.read_exact(&mut buf16)?;
     let uptime = u128::from_le_bytes(buf16);
+    let mut cal = [0u128; CALENDAR_DIGITS];
+    cal.copy_from_slice(&stored_cal[..CALENDAR_DIGITS]);
     Ok((cal, iter, BigUint { limbs, len }, uptime))
 }
 
@@ -1207,7 +1260,7 @@ struct Snapshot {
     instance_id: String,
     sequence: u64,
     current_number: String,
-    calendar: [String; 8],
+    calendar: [String; CALENDAR_DIGITS],
     progress: String,
     speed: f64,
     running: bool,
@@ -1220,7 +1273,7 @@ struct CheckerUpdate {
 }
 
 impl Snapshot {
-    fn new(cal: &[u128; 8], iter: u128, current: &BigUint) -> Self {
+    fn new(cal: &[u128; CALENDAR_DIGITS], iter: u128, current: &BigUint) -> Self {
         Self {
             instance_id: format!(
                 "{}-{}",
@@ -1237,7 +1290,7 @@ impl Snapshot {
     }
     fn update(
         &mut self,
-        cal: &[u128; 8],
+        cal: &[u128; CALENDAR_DIGITS],
         iter: u128,
         current: &BigUint,
         speed: f64,
@@ -2464,8 +2517,7 @@ fn handle_request(
                                 }),
                             message: input.message.trim().to_string(),
                             eternity_date: format!(
-                                "{}.{}.{}.{}.{}.{}.{}.{}:{}",
-                                state.calendar[7],
+                                "{}.{}.{}.{}.{}.{}.{}:{}",
                                 state.calendar[6],
                                 state.calendar[5],
                                 state.calendar[4],
@@ -2666,7 +2718,7 @@ fn checker_process(address: &str, erdos_strauss: bool) {
             }
             None => {
                 println!("[INFO] No save file found. Starting from the beginning.\n");
-                ([0u128; 8], 0u128, BigUint::from_u128(1), 0)
+                ([0u128; CALENDAR_DIGITS], 0u128, BigUint::from_u128(1), 0)
             }
         };
 
@@ -2730,23 +2782,18 @@ fn checker_process(address: &str, erdos_strauss: bool) {
             }
             let saved_cal = cal;
             let saved_iter = start_iter;
-            let saved_current = current;
-            let result = engine.process_batch(&mut cal, &mut start_iter, &mut current, &mut || {
-                if last_save.elapsed() >= save_interval {
-                    if let Err(e) = save_state_at(
-                        state_file,
-                        temp_file,
-                        &saved_cal,
-                        saved_iter,
-                        &saved_current,
-                        &uptime,
-                    ) {
-                        eprintln!("[ERROR] Saving state: {e}");
+            let result =
+                engine.process_batch(&mut cal, &mut start_iter, &mut current, &mut |candidate| {
+                    if last_save.elapsed() >= save_interval {
+                        if let Err(e) = save_state_at(
+                            state_file, temp_file, &saved_cal, saved_iter, candidate, &uptime,
+                        ) {
+                            eprintln!("[ERROR] Saving state: {e}");
+                        }
+                        last_save = Instant::now();
                     }
-                    last_save = Instant::now();
-                }
-                SHUTDOWN.load(AtomicOrdering::Relaxed)
-            });
+                    SHUTDOWN.load(AtomicOrdering::Relaxed)
+                });
             match result {
                 Ok(Some((processed, tick))) => {
                     processed_since_frame = processed_since_frame.saturating_add(processed);
