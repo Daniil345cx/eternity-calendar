@@ -1,6 +1,6 @@
 {
   "tasks": {
     "build": "deno run --allow-read=app.js,interpolation.js --allow-write=app.min.js build.js",
-    "test": "deno test --no-remote --no-npm --allow-read=app.js interpolation_test.js comments_test.js"
+    "test": "deno test --no-remote --no-npm --allow-read=app.js,index.html interpolation_test.js comments_test.js password_test.js"
   }
 }

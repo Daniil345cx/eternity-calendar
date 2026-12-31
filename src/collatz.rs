@@ -133,6 +133,7 @@ pub(super) type BigUint = BigUintN<MAX_LIMBS>;
 pub(super) enum ArithmeticError {
     Overflow,
     SearchLimit,
+    Interrupted,
 }
 
 impl<const LIMBS: usize> Ord for BigUintN<LIMBS> {
@@ -678,12 +679,51 @@ pub(super) fn step(n: &mut BigUint) -> Result<u32, ArithmeticError> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn collatz_converges(
     start: &BigUint,
     precomputed: Option<(u32, u64)>,
     checkpoint: &mut BigUint,
     hare: &mut BigUint,
     detection_after: u64,
+) -> Result<bool, ArithmeticError> {
+    collatz_converges_interruptible(
+        start,
+        precomputed,
+        checkpoint,
+        hare,
+        detection_after,
+        || false,
+    )
+}
+
+pub(super) fn collatz_converges_interruptible(
+    start: &BigUint,
+    precomputed: Option<(u32, u64)>,
+    checkpoint: &mut BigUint,
+    hare: &mut BigUint,
+    detection_after: u64,
+    interrupt: impl FnMut() -> bool,
+) -> Result<bool, ArithmeticError> {
+    collatz_converges_with_poll_interval(
+        start,
+        precomputed,
+        checkpoint,
+        hare,
+        detection_after,
+        4096,
+        interrupt,
+    )
+}
+
+fn collatz_converges_with_poll_interval(
+    start: &BigUint,
+    precomputed: Option<(u32, u64)>,
+    checkpoint: &mut BigUint,
+    hare: &mut BigUint,
+    detection_after: u64,
+    poll_interval: u16,
+    mut interrupt: impl FnMut() -> bool,
 ) -> Result<bool, ArithmeticError> {
     if start.is_one() || start.is_even() {
         return Ok(true);
@@ -703,8 +743,16 @@ pub(super) fn collatz_converges(
     let mut power = 1u64;
     let mut cycle_length = 0u64;
     let mut detecting = false;
+    let mut until_poll = poll_interval;
 
     loop {
+        if until_poll == 0 {
+            if interrupt() {
+                return Err(ArithmeticError::Interrupted);
+            }
+            until_poll = poll_interval;
+        }
+        until_poll -= 1;
         let consumed_steps = step(hare).map_err(|_| ArithmeticError::Overflow)? as u64;
         classical_steps = classical_steps.saturating_add(consumed_steps.max(1));
         if hare.is_one() || *hare < *start {
@@ -730,5 +778,83 @@ pub(super) fn collatz_converges(
             power = power.saturating_mul(2);
             cycle_length = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn benchmark_interruptible_candidates() {
+        let candidates = sieve_candidates();
+        let mut checkpoint = BigUint::from_u128(1);
+        let mut hare = checkpoint;
+        let start = std::time::Instant::now();
+        let mut polls = 0u64;
+        let mut checked = 0u64;
+        for _ in 0..8 {
+            for index in (0..candidates.len()).step_by(101).take(100_000) {
+                let n = BigUint::from_u128((1u128 << 40) + candidates.residues[index] as u128);
+                let result = collatz_converges_interruptible(
+                    &n,
+                    Some(candidates.precomputed(index)),
+                    &mut checkpoint,
+                    &mut hare,
+                    CYCLE_DETECTION_AFTER,
+                    || {
+                        polls += 1;
+                        std::hint::black_box(start.elapsed());
+                        false
+                    },
+                )
+                .unwrap();
+                std::hint::black_box(result);
+                checked += 1;
+            }
+        }
+        eprintln!(
+            "candidates={checked} polls={polls} elapsed={:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn interrupted_candidate_does_not_advance_progress() {
+        let table = Box::leak(Box::new(generate_sieve_candidates(8)));
+        let residue = table.residues[0];
+        let mut sieve = SieveCursor {
+            candidates: table,
+            index: 0,
+        };
+        let mut current = BigUint::from_u128(residue as u128);
+        let original = current;
+        let mut cal = [0; 8];
+        let mut iter = 0;
+        let mut checkpoint = BigUint::from_u128(1);
+        let mut hare = checkpoint;
+        let result = process_batch(
+            &mut cal,
+            &mut iter,
+            &mut current,
+            &mut sieve,
+            |number, _| {
+                collatz_converges_with_poll_interval(
+                    number,
+                    None,
+                    &mut checkpoint,
+                    &mut hare,
+                    0,
+                    1,
+                    || true,
+                )
+            },
+        );
+        assert_eq!(result, Err(ArithmeticError::Interrupted));
+        assert_eq!(current, original);
+        assert_eq!(iter, 0);
+        assert_eq!(cal, [0; 8]);
+        assert_eq!(sieve.index, 0);
     }
 }

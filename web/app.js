@@ -11,16 +11,17 @@ import {
 const $ = (id) => document.getElementById(id);
 const translations = {
   ru: {
+    passwordPolicy: "Пароль должен содержать от 10 до 128 символов ASCII.", accountError: "Не удалось выполнить операцию. Попробуйте ещё раз.", registrationError: "Ник занят или данные не подходят.",
     language: "Язык", about: "Что это?", source: "Исходный код",
     backend: "Исходный код backend", sourceUnavailable: "Адрес исходного кода не настроен",
-    title: "Календарь вечности", calendar: "Календарь", connecting: "Подключение",
+    title: "Календарь Вечности", calendar: "Календарь", connecting: "Подключение",
     current: "Текущее число", lastSnapshot: "Последний снимок:", eternalTime: "Текущее время Вечности",
-    calendarAria: "Разряды календаря вечности", utc: "UTC (Гринвич)", unix: "UNIX-время",
+    calendarAria: "Разряды календаря Вечности", utc: "UTC (Гринвич)", unix: "UNIX-время",
     waiting: "Ожидание данных", uptime: "Суммарное время работы сервера",
     sync: "Последняя синхронизация", future: "Будущие события", eventsAria: "Список будущих событий",
     loading: "Загружаем события…", event: "Событие", closeDialog: "Закрыть диалог", close: "Закрыть",
     noConnection: "Нет связи", stale: "Снимок устарел", stopped: "Остановлено",
-    staleWarning: "Новый снимок не получен 10 минут: прогноз остановлен.",
+    staleWarning: "Новый снимок не получен 5 минут: прогноз остановлен.",
     offlineWarning: "Нет связи: показана ограниченная оценка.",
     noData: "Нет данных", retry: "Не удалось получить данные сервера. Повторяем подключение.",
     noTitle: "Без названия", noEvents: "Пока событий нет. Вечность только начинается.",
@@ -31,6 +32,7 @@ const translations = {
     about4: "Если связь с сервером теряется, то числа продолжают обновляется согласно последним полученным данным о скорости перебора. Как только связь восстанавливается - счётчик синхронизируется.",
   },
   en: {
+    passwordPolicy: "The password must be 10 to 128 ASCII characters.", accountError: "Could not complete the request. Please try again.", registrationError: "Nickname is taken or the details are invalid.",
     language: "Language", about: "About", source: "Source code", backend: "Backend source code",
     sourceUnavailable: "Source code address is not configured", title: "Eternity Calendar",
     calendar: "Calendar", connecting: "Connecting", current: "Current number", lastSnapshot: "Last snapshot:",
@@ -39,7 +41,7 @@ const translations = {
     sync: "Last synchronization", future: "Upcoming events", eventsAria: "List of upcoming events",
     loading: "Loading events…", event: "Event", closeDialog: "Close dialog", close: "Close",
     noConnection: "Disconnected", stale: "Snapshot is stale", stopped: "Stopped",
-    staleWarning: "No new snapshot for 10 minutes: prediction has stopped.",
+    staleWarning: "No new snapshot for 5 minutes: prediction has stopped.",
     offlineWarning: "Disconnected: showing a limited estimate.", noData: "No data",
     retry: "Could not get server data. Retrying connection.", noTitle: "Untitled",
     noEvents: "No events yet. Eternity is just beginning.", eventsError: "Could not load events.", comments: "Comments", comment: "Comment", commentWarning: "Warning! Comments are permanent and cannot be deleted or edited.", postComment: "Commit to Eternity", login: "Sign in", register: "Create account", nickname: "Nickname", password: "Password", newPassword: "New password", accountMenu: "Account menu", logout: "Sign out", changePassword: "Change password", deleteAccount: "Delete account", confirmDelete: "Confirm deletion", currentPassword: "Current password", deletePrompt: "Enter your password to confirm.", deleteConfirm: (name) => `Delete account “${name}”? Its comments will remain anonymous.`, deleteTitle: "Delete account", changePasswordTitle: "Change password", wrongDeletePassword: "Incorrect password. The account was not deleted.", wrongCurrentPassword: "Current password is incorrect.", passwordTooShort: "The new password must be at least 10 characters.", accountUnavailable: "Nickname is taken or the details are invalid (password must be at least 10 characters).", wrongLogin: "Incorrect nickname or password.", anonymousHint: "Comments are anonymous when signed out", published: "Comment published.", publishFailed: "Could not publish. Check the submitted fields.", loadCommentsFailed: "Could not load comments.", noComments: "No comments yet.", reply: "Reply", replyTo: "Reply to", sendReply: "Post reply", replyFailed: "Could not post reply", voteFor: "Upvote", voteAgainst: "Downvote", rating: "Rating", safetyTitle: "Visual effects warning", safetyWarning: "Warning! This page uses rapidly changing visual elements (the checked-number counter), which may cause discomfort or seizures in people with photosensitive epilepsy.", safetySlow: "Yes, I have epilepsy (1 frame/sec)", safetyFast: "No, I do not have epilepsy", slowCounter: "Reduced-motion counter (1 frame/sec)", fastCounter: "Fast counter", counterAria: "Toggle counter update frequency",
@@ -103,6 +105,8 @@ let replyTo = null;
 let commentsCache = [];
 let localComments = [];
 let commentsCursor = null;
+let commentsLatestCursor = null;
+let commentsDiscoveryBusy = false;
 let commentsPages = 0;
 let commentsBusy = false;
 let commentsRefreshPending = false;
@@ -121,22 +125,42 @@ try {
   voterKey = crypto.randomUUID().replaceAll("-", "");
 }
 
+async function submitCommentVote(comment, direction) {
+  const response = await fetch("/api/comments/vote", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ comment_id: comment.id, voter_key: voterKey, direction }),
+  });
+  if (!response.ok) throw new Error("vote rejected");
+  const result = await response.json();
+  if (result.ok !== true || !Number.isSafeInteger(result.upvotes) || result.upvotes < 0 ||
+      !Number.isSafeInteger(result.downvotes) || result.downvotes < 0 ||
+      (result.direction !== 1 && result.direction !== -1)) throw new Error("invalid vote response");
+  comment.upvotes = result.upvotes;
+  comment.downvotes = result.downvotes;
+  try { localStorage.setItem(`eternity-vote:${comment.id}`, String(result.direction)); } catch { /* Vote still applies on the server. */ }
+}
+
 function renderComments() {
   const t = translations[language];
   const list = $("comments-list");
   const byParent = new Map();
   const commentElements = [];
-  const allComments = [...commentsCache, ...localComments.filter((comment) => !commentsCache.some((item) => item.id === comment.id))];
   const pagedIds = new Set(commentsCache.map((comment) => comment.id));
+  const allComments = [...commentsCache, ...localComments.filter((comment) => !pagedIds.has(comment.id))];
+  const byId = new Map(allComments.map((comment) => [comment.id, comment]));
   for (const comment of allComments) {
-    const key = comment.parent_id || "";
+    const key = comment.parent_id && byId.has(comment.parent_id) ? comment.parent_id : "";
     if (!byParent.has(key)) byParent.set(key, []);
     byParent.get(key).push(comment);
   }
   const maxIndent = Math.max(0, Math.floor(list.clientWidth / 2));
-  const renderBranch = (parentId, container, depth, ancestors = new Set()) => {
-    for (const comment of byParent.get(parentId) || []) {
-      if (ancestors.has(comment.id)) continue;
+  const renderBranch = (container) => {
+    const stack = (byParent.get("") || []).map((comment) => [comment, 0]).reverse();
+    const visited = new Set();
+    while (stack.length) {
+      const [comment, depth] = stack.pop();
+      if (visited.has(comment.id)) continue;
+      visited.add(comment.id);
       const thread = document.createElement("article");
       thread.className = "comment-thread";
       if (pagedIds.has(comment.id)) commentElements.push(thread);
@@ -154,7 +178,7 @@ function renderComments() {
       meta.append(nickname, eternal, utc);
       card.append(meta);
       if (comment.parent_id) {
-        const target = allComments.find((item) => item.id === comment.parent_id);
+        const target = byId.get(comment.parent_id);
         const label = document.createElement("p");
         label.className = "comment-target";
         label.textContent = `${t.replyTo} ${target?.nickname || "[deleted]"}`;
@@ -176,19 +200,12 @@ function renderComments() {
         vote.setAttribute("aria-label", `${direction === 1 ? t.voteFor : t.voteAgainst}: ${count}`);
         vote.setAttribute("aria-pressed", currentVote === String(direction) ? "true" : "false");
         vote.addEventListener("click", async () => {
-          const response = await fetch("/api/comments/vote", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ comment_id: comment.id, voter_key: voterKey, direction }),
-          });
-          if (!response.ok) return;
-          try { localStorage.setItem(`eternity-vote:${comment.id}`, String(direction)); } catch { /* Vote still applies on the server. */ }
-          if (localComments.some((item) => item.id === comment.id)) {
-            if (currentVote === "1") comment.upvotes--;
-            if (currentVote === "-1") comment.downvotes--;
-            if (direction === 1) comment.upvotes++;
-            else comment.downvotes++;
-          }
-          await updateComments();
+          for (const button of votes.querySelectorAll("button")) button.disabled = true;
+          try {
+            await submitCommentVote(comment, direction);
+            renderComments();
+          } catch { /* Leave the existing vote visible on network failure. */ }
+          finally { for (const button of votes.querySelectorAll("button")) button.disabled = false; }
         });
         votes.append(vote);
       }
@@ -206,26 +223,35 @@ function renderComments() {
         const form = document.createElement("form"); form.className = "inline-reply-form";
         const label = document.createElement("label"); label.textContent = `${t.replyTo} ${comment.nickname}`;
         const textarea = document.createElement("textarea"); textarea.maxLength = 4000; textarea.required = true; textarea.rows = 2;
+        textarea.addEventListener("input", () => textarea.setCustomValidity(""));
         const submit = document.createElement("button"); submit.type = "submit"; submit.textContent = t.sendReply;
+        submit.addEventListener("click", () => textarea.setCustomValidity(""));
         form.append(label, textarea, submit);
         form.addEventListener("submit", async (event) => {
           event.preventDefault(); submit.disabled = true;
-          const response = await fetch("/api/comments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ parent_id: comment.id, message: textarea.value }) });
-          if (response.ok) addPostedComment(await response.json());
-          else { submit.disabled = false; textarea.setCustomValidity(t.replyFailed); textarea.reportValidity(); }
+          try {
+            const response = await postComment({ parent_id: comment.id, message: textarea.value });
+            if (!response.ok) throw new Error("comment rejected");
+            addPostedComment(await response.json());
+          } catch (error) {
+            textarea.setCustomValidity(error.message === "account changed"
+              ? (language === "ru" ? "Сессия изменилась. Проверьте аккаунт и попробуйте снова." : "Your session changed. Check your account and try again.")
+              : t.replyFailed);
+            textarea.reportValidity();
+          }
+          finally { submit.disabled = false; }
         });
         thread.append(form); textarea.focus();
       });
       card.append(body, votes, reply);
       thread.append(card);
       container.append(thread);
-      const next = new Set(ancestors);
-      next.add(comment.id);
-      renderBranch(comment.id, container, depth + 1, next);
+      const children = byParent.get(comment.id) || [];
+      for (let i = children.length - 1; i >= 0; i--) stack.push([children[i], depth + 1]);
     }
   };
   list.replaceChildren();
-  renderBranch("", list, 0);
+  renderBranch(list);
   if (!allComments.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
@@ -251,7 +277,7 @@ function renderComments() {
 }
 
 function addPostedComment(comment) {
-  localComments.push(comment);
+  if (!commentsCache.some((item) => item.id === comment.id) && !localComments.some((item) => item.id === comment.id)) localComments.push(comment);
   renderComments();
 }
 
@@ -262,6 +288,33 @@ async function fetchCommentsPage(cursor) {
   const page = await response.json();
   if (!Array.isArray(page.comments) || !(page.next_cursor === null || typeof page.next_cursor === "string")) throw new Error("invalid comments page");
   return page;
+}
+
+async function discoverComments() {
+  if (commentsDiscoveryBusy) return;
+  if (commentsLatestCursor === null) {
+    if (!commentsBusy) await updateComments();
+    return;
+  }
+  commentsDiscoveryBusy = true;
+  try {
+    const response = await fetch(`/api/comments?after=${encodeURIComponent(commentsLatestCursor)}`, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw new Error("comments unavailable");
+    const page = await response.json();
+    if (!Array.isArray(page.comments) || typeof page.latest_cursor !== "string" ||
+        !(page.next_cursor === null || typeof page.next_cursor === "string")) throw new Error("invalid comments page");
+    const known = new Set([...commentsCache, ...localComments].map((comment) => comment.id));
+    let added = false;
+    for (const comment of page.comments) {
+      if (!known.has(comment.id)) { localComments.push(comment); known.add(comment.id); added = true; }
+    }
+    commentsLatestCursor = page.latest_cursor;
+    if (added) renderComments();
+  } catch {
+    $("comment-status").textContent = translations[language].loadCommentsFailed;
+  } finally {
+    commentsDiscoveryBusy = false;
+  }
 }
 
 async function loadMoreComments() {
@@ -294,6 +347,10 @@ async function updateComments(includeNew = false) {
     let pages = 0;
     do {
       const page = await fetchCommentsPage(cursor);
+      if (pages === 0 && commentsLatestCursor === null) {
+        if (typeof page.latest_cursor !== "string") throw new Error("invalid comments watermark");
+        commentsLatestCursor = page.latest_cursor;
+      }
       for (const comment of page.comments) {
         if (!known.has(comment.id)) { refreshed.push(comment); known.add(comment.id); }
       }
@@ -381,13 +438,24 @@ function renderAccount() {
 }
 
 async function updateAccount() {
-  try { const response = await fetch("/api/account", { cache: "no-store" }); account = (await response.json()).nickname; }
-  catch { account = null; }
+  const response = await fetch("/api/account", { cache: "no-store" });
+  if (!response.ok) throw new Error("account unavailable");
+  const data = await response.json();
+  if (data.nickname !== null && typeof data.nickname !== "string") throw new Error("invalid account response");
+  account = data.nickname;
   renderAccount();
+}
+
+function validNewPassword(password) {
+  return password.length >= 10 && password.length <= 128 && /^[\x00-\x7f]+$/.test(password);
 }
 
 $("account-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (!validNewPassword($("account-password").value) || (accountMode === "password" && !validNewPassword($("new-password").value))) {
+    $("account-status").textContent = translations[language].passwordPolicy;
+    return;
+  }
   const url = accountMode === "delete" ? "/api/account/delete" : `/api/account/${accountMode}`;
   const payload = accountMode === "delete" ? { password: $("account-password").value }
     : accountMode === "password" ? { current_password: $("account-password").value, new_password: $("new-password").value }
@@ -395,11 +463,29 @@ $("account-form").addEventListener("submit", async (event) => {
   const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
   if (response.ok) { $("account-dialog").close(); $("account-password").value = ""; $("new-password").value = ""; $("account-nickname").hidden = false; $("account-nickname").required = true; $("account-nickname-row").hidden = false; $("account-fixed-nickname").hidden = true; $("new-password-row").hidden = true; $("account-password-label").textContent = translations[language].password; await updateAccount(); }
   else if (accountMode === "delete") $("account-status").textContent = translations[language].wrongDeletePassword;
-  else if (accountMode === "password") $("account-status").textContent = response.status === 403 ? translations[language].wrongCurrentPassword : translations[language].passwordTooShort;
-  else $("account-status").textContent = accountMode === "register" ? translations[language].accountUnavailable : translations[language].wrongLogin;
+  else if (accountMode === "password") $("account-status").textContent = response.status === 403 ? translations[language].wrongCurrentPassword : translations[language].accountError;
+  else $("account-status").textContent = accountMode === "register" ? translations[language].registrationError : translations[language].wrongLogin;
 });
 $("account-dialog").querySelector(".account-dialog-close").addEventListener("click", () => $("account-dialog").close());
-updateAccount();
+updateAccount().catch(() => {});
+
+async function postComment(payload) {
+  const expectedAccount = account;
+  await updateAccount();
+  if (account !== expectedAccount) throw new Error("account changed");
+  const response = await fetch("/api/comments", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, expected_nickname: expectedAccount }),
+  });
+  if (response.status === 401) {
+    const body = await response.json().catch(() => null);
+    if (body?.error === "account_changed") {
+      await updateAccount().catch(() => {});
+      throw new Error("account changed");
+    }
+  }
+  return response;
+}
 
 $("comment-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -411,16 +497,15 @@ $("comment-form").addEventListener("submit", async (event) => {
       parent_id: null,
       message: $("comment-message").value,
     };
-    const response = await fetch("/api/comments", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const response = await postComment(payload);
     if (!response.ok) throw new Error("comment rejected");
     addPostedComment(await response.json());
     $("comment-message").value = "";
     status.textContent = translations[language].published;
-  } catch {
-    status.textContent = translations[language].publishFailed;
+  } catch (error) {
+    status.textContent = error.message === "account changed"
+      ? (language === "ru" ? "Сессия изменилась. Проверьте аккаунт и попробуйте снова." : "Your session changed. Check your account and try again.")
+      : translations[language].publishFailed;
   } finally { button.disabled = false; }
 });
 
@@ -575,6 +660,10 @@ async function updateState() {
     if (!response.ok) throw new Error("state request failed");
     const data = await response.json();
     if (!validState(data)) throw new Error("invalid state");
+    if (!synchronizer.accept(data, performance.now())) {
+      render();
+      return;
+    }
     $("utc").textContent = formatDate(new Date(data.utc), true);
     const unix = data.unix_seconds;
     const hex = unix < 0
@@ -591,10 +680,6 @@ async function updateState() {
     $("uptime").textContent = uptimeSeconds === null
       ? translations[language].noData
       : formatUptime(BigInt(uptimeSeconds));
-    if (!synchronizer.accept(data, performance.now())) {
-      render();
-      return;
-    }
     $("sync-time").textContent = `${translations[language].sync}: ${formatDate(new Date())}`;
     state = data;
     receivedAt = performance.now();
@@ -749,9 +834,10 @@ async function poll(callback, delay) {
     await new Promise((resolve) => setTimeout(resolve, nextRun - now));
   }
 }
-poll(updateState, 100);
+poll(updateState, 1000);
 poll(updateEvents, 30000);
 updateComments();
+setInterval(discoverComments, 30000);
 updateConfig();
 const parallaxBackground = document.querySelector(".parallax-background");
 let parallaxFrame = 0;

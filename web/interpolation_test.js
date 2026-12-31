@@ -35,7 +35,7 @@ Deno.test("uptime formats large decimal values and time units", () => {
 Deno.test("uptime interpolation uses elapsed time and is bounded", () => {
   equal(uptimeAt("9007199254740993000", 1999), 9007199254740993001n);
   equal(uptimeAt("0", -1000), 0n);
-  equal(uptimeAt("0", 700000), 600n);
+  equal(uptimeAt("0", 700000), 300n);
 });
 Deno.test("interpolates completed checks", () => {
   equal(interpolate(state(), 1500).progress, 15n);
@@ -85,7 +85,7 @@ Deno.test("wraps the full 1024-bit calendar", () => {
 });
 Deno.test("paused state does not advance and elapsed time is bounded", () => {
   equal(interpolate(state({ running: false }), 1000).progress, 0n);
-  equal(interpolate(state(), 700000).progress, 6000n);
+  equal(interpolate(state(), 700000).progress, 3000n);
   equal(interpolate(state(), -1).progress, 0n);
 });
 Deno.test("current uses bigint and supports large and fractional rates", () => {
@@ -100,11 +100,11 @@ Deno.test("current uses bigint and supports large and fractional rates", () => {
     interpolate(state({ speed: 1e20 }), 1000).current,
     100000000000000000000n,
   );
-  equal(interpolate(state({ speed: 0.000001 }), 600000).current, 0n);
-  equal(interpolate(state(), 600000).current, 6000n);
-  equal(interpolate(state(), 600001).current, 6000n);
+  equal(interpolate(state({ speed: 0.000001 }), 300000).current, 0n);
+  equal(interpolate(state(), 300000).current, 3000n);
+  equal(interpolate(state(), 300001).current, 3000n);
 });
-Deno.test("current holds across snapshots, stops, and resets on instance change", () => {
+Deno.test("stopped current holds prediction and resets on instance change", () => {
   const sync = createSynchronizer();
   sync.accept(
     state({ instance_id: "a", sequence: 1, current_number: "100" }),
@@ -148,7 +148,7 @@ Deno.test("rejects stale and duplicate responses and retired instances", () => {
   equal(sync.accept(state({ instance_id: "a", sequence: 5 }), 4), false);
   equal(sync.value(3).progress, 0n);
 });
-Deno.test("stopped prediction holds and restart resets it", () => {
+Deno.test("stopped snapshot holds prediction and restart extrapolates", () => {
   const sync = createSynchronizer();
   sync.accept(state({ instance_id: "a", sequence: 1 }), 0);
   sync.accept(
@@ -156,8 +156,42 @@ Deno.test("stopped prediction holds and restart resets it", () => {
     1000,
   );
   equal(sync.value(2000).progress, 10n);
-  sync.accept(state({ instance_id: "b", sequence: 0, progress: "1" }), 2000);
-  equal(sync.value(2000).progress, 1n);
+  sync.accept(state({ instance_id: "a", sequence: 3, progress: "2" }), 2000);
+  equal(sync.value(3000).progress, 12n);
+});
+Deno.test("stopped snapshot holds calendar prediction", () => {
+  const sync = createSynchronizer();
+  sync.accept(state({ instance_id: "a", sequence: 1, progress: String(RADIX - 1n), speed: 1 }), 0);
+  sync.accept(state({ instance_id: "a", sequence: 2, progress: String(RADIX - 1n), speed: 1 }), 1000);
+  equal(sync.value(1000).calendar[0], 1n);
+  sync.accept(state({ instance_id: "a", sequence: 3, running: false, progress: String(RADIX - 1n) }), 1000);
+  equal(sync.value(2000).calendar[0], 1n);
+  equal(sync.value(2000).progress, 0n);
+});
+
+Deno.test("rejected snapshots leave auxiliary displays unchanged", async () => {
+  const source = await Deno.readTextFile(new URL("./app.js", import.meta.url));
+  const update = source.slice(source.indexOf("async function updateState()"), source.indexOf("\nfunction eventDate"));
+  const run = new Function("fetch", "createSynchronizer", "formatUptime", "uptimeAt", `
+    const synchronizer = createSynchronizer(), elements = {};
+    const $ = (id) => elements[id] ||= { textContent: "" };
+    const language = "en", translations = { en: { noData: "none", sync: "sync" } };
+    const validState = () => true, format = String, formatDate = (date) => date.toISOString();
+    let connected = false, uptimeSeconds = null, uptimeReceivedAt = 0, frozenUptime = null;
+    let state = null, receivedAt = 0;
+    function render() {}
+    ${update}
+    return { updateState, elements };
+  `);
+  const snapshots = [
+    state({ instance_id: "a", sequence: 2, utc: "2024-01-02T00:00:00Z", unix_seconds: 20, total_uptime_seconds: "10" }),
+    state({ instance_id: "a", sequence: 1, utc: "2024-01-01T00:00:00Z", unix_seconds: 10, total_uptime_seconds: "1" }),
+  ];
+  const app = run(async () => ({ ok: true, json: async () => snapshots.shift() }), createSynchronizer, formatUptime, uptimeAt);
+  await app.updateState();
+  const before = ["utc", "unix", "uptime", "sync-time", "authoritative-number"].map((id) => app.elements[id].textContent);
+  await app.updateState();
+  equal(["utc", "unix", "uptime", "sync-time", "authoritative-number"].map((id) => app.elements[id].textContent), before);
 });
 Deno.test("prediction is retained across the full calendar wrap", () => {
   const sync = createSynchronizer();
