@@ -224,7 +224,7 @@ function renderComments() {
         document.querySelectorAll(".inline-reply-form").forEach((form) => form.remove());
         const form = document.createElement("form"); form.className = "inline-reply-form";
         const label = document.createElement("label"); label.textContent = `${t.replyTo} ${comment.nickname}`;
-        const textarea = document.createElement("textarea"); textarea.maxLength = 4000; textarea.required = true; textarea.rows = 2;
+        const textarea = document.createElement("textarea"); textarea.maxLength = 655360; textarea.required = true; textarea.rows = 2;
         textarea.addEventListener("input", () => textarea.setCustomValidity(""));
         const submit = document.createElement("button"); submit.type = "submit"; submit.textContent = t.sendReply;
         submit.addEventListener("click", () => textarea.setCustomValidity(""));
@@ -238,7 +238,7 @@ function renderComments() {
           } catch (error) {
             textarea.setCustomValidity(error.message === "account changed"
               ? (language === "ru" ? "Сессия изменилась. Проверьте аккаунт и попробуйте снова." : "Your session changed. Check your account and try again.")
-              : t.replyFailed);
+              : error.message.startsWith("Извините, фильтры вечности") ? error.message : t.replyFailed);
             textarea.reportValidity();
           }
           finally { submit.disabled = false; }
@@ -486,6 +486,12 @@ async function postComment(payload) {
       throw new Error("account changed");
     }
   }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    if (typeof body?.error === "string" && body.error.startsWith("Извините, фильтры вечности")) {
+      throw new Error(body.error);
+    }
+  }
   return response;
 }
 
@@ -507,7 +513,7 @@ $("comment-form").addEventListener("submit", async (event) => {
   } catch (error) {
     status.textContent = error.message === "account changed"
       ? (language === "ru" ? "Сессия изменилась. Проверьте аккаунт и попробуйте снова." : "Your session changed. Check your account and try again.")
-      : translations[language].publishFailed;
+      : error.message.startsWith("Извините, фильтры вечности") ? error.message : translations[language].publishFailed;
   } finally { button.disabled = false; }
 });
 

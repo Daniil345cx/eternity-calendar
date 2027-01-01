@@ -21,77 +21,37 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 mod collatz;
+mod comment_filter;
+mod engine;
+mod engine_common;
 mod erdos_strauss;
-use collatz::{
-    ArithmeticError, BigUint, CALENDAR_DIGITS, CYCLE_DETECTION_AFTER, MAX_LIMBS, SIEVE_SIZE,
-    SieveCursor, collatz_converges_interruptible,
-};
-
-struct CollatzEngine {
-    sieve: SieveCursor,
-    checkpoint: BigUint,
-    hare: BigUint,
-}
-
-impl CollatzEngine {
-    fn new(current: &BigUint) -> Self {
-        Self {
-            sieve: SieveCursor::new(current.limbs[0] as usize & (SIEVE_SIZE - 1)),
-            checkpoint: BigUint::from_u128(1),
-            hare: BigUint::from_u128(1),
-        }
-    }
-}
-
-enum Engine {
-    Collatz(CollatzEngine),
-    ErdosStrauss(erdos_strauss::ErdosStraussEngine),
-}
-
-impl Engine {
-    #[inline(always)]
-    fn process_batch(
-        &mut self,
-        cal: &mut [u128; CALENDAR_DIGITS],
-        iter: &mut u128,
-        current: &mut BigUint,
-        checkpoint: &mut impl FnMut(&BigUint) -> bool,
-    ) -> Result<Option<(u128, bool)>, ArithmeticError> {
-        match self {
-            Self::Collatz(engine) => {
-                collatz::process_batch(cal, iter, current, &mut engine.sieve, |number, precalc| {
-                    collatz_converges_interruptible(
-                        number,
-                        precalc,
-                        &mut engine.checkpoint,
-                        &mut engine.hare,
-                        CYCLE_DETECTION_AFTER,
-                        || checkpoint(number),
-                    )
-                })
-            }
-            Self::ErdosStrauss(engine) => engine.process_batch(cal, iter, current),
-        }
-    }
-}
+use collatz::MAX_LIMBS;
+#[cfg(test)]
+use collatz::{CYCLE_DETECTION_AFTER, SIEVE_SIZE, SieveCursor};
 #[cfg(test)]
 use collatz::{
     POW3, SIEVE_BITS, SIEVE_CACHE_HEADER_SIZE, advance_calendar, collatz_converges,
     generate_sieve_candidates, load_sieve_cache, process_batch, save_sieve_cache_atomic,
     sieve_candidates, sieve_precomputation, step,
 };
+use engine::Engine;
+use engine_common::{ArithmeticError, BigUint, CALENDAR_DIGITS};
 
 const STATE_FILE: &str = "eternity_state.bin";
 const TEMP_FILE: &str = "eternity_state.tmp";
 const STATE_MARKER: [u8; 16] = [0xff; 16];
 const STATE_VERSION: u8 = 3;
+const SAVE_CHECK_INTERVAL: u128 = 400_000;
+use comment_filter::{LOW_ENTROPY_ERROR, MAX_COMMENT_BYTES};
+const MAX_COMMENT_REQUEST_BYTES: usize = MAX_COMMENT_BYTES * 6 + 2048;
 static COMMENT_ID: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 extern "C" fn request_shutdown(_: libc::c_int) {
     SHUTDOWN.store(true, AtomicOrdering::Relaxed);
@@ -312,7 +272,7 @@ mod tests {
             assert_eq!(&axum::body::to_bytes(response.into_body(), 1024).await.unwrap()[..], b"{\"nickname\":\"alice\"}");
             let request = Request::builder().method(Method::POST).uri("/api/comments").header(header::HOST, "calendar.test").header(header::ORIGIN, "https://attacker.test").body(Body::from("{}" )).unwrap();
             assert_eq!(axum_request(State(state.clone()), remote, request).await.status(), StatusCode::FORBIDDEN);
-            let request = Request::builder().method(Method::POST).uri("/api/comments").body(Body::from(vec![b'x'; 16_385])).unwrap();
+            let request = Request::builder().method(Method::POST).uri("/api/comments").body(Body::from(vec![b'x'; MAX_COMMENT_BYTES * 6 + 2049])).unwrap();
             assert_eq!(axum_request(State(state.clone()), remote, request).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
             let request = Request::builder().uri("/api/comments?cursor=invalid").body(Body::empty()).unwrap();
             assert_eq!(axum_request(State(state.clone()), remote, request).await.status(), StatusCode::BAD_REQUEST);
@@ -348,6 +308,15 @@ mod tests {
         assert!(valid_new_password(&"a".repeat(128)));
         assert!(!valid_new_password(&"a".repeat(129)));
         assert!(!valid_new_password("abcdefghijя"));
+    }
+
+    #[test]
+    fn low_entropy_comment_returns_the_exact_spam_message() {
+        assert_eq!(
+            LOW_ENTROPY_ERROR,
+            "Извините, фильтры вечности посчитали данный комментарий спамом, т.к. у него крайне низкая энтропия"
+        );
+        assert!(comment_filter::is_low_entropy(&"спам".repeat(1000)));
     }
 
     #[test]
@@ -1195,6 +1164,7 @@ fn save_state_at(
     current: &BigUint,
     uptime: &Uptime,
 ) -> io::Result<()> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     save_state_to(
         Path::new(state_file),
         Path::new(temp_file),
@@ -1203,6 +1173,53 @@ fn save_state_at(
         current,
         uptime,
     )
+}
+
+#[derive(Clone, Copy)]
+struct SaveRequest {
+    cal: [u128; CALENDAR_DIGITS],
+    iter: u128,
+    current: BigUint,
+}
+
+fn start_save_worker(
+    state_file: &'static str,
+    temp_file: &'static str,
+    uptime: Arc<Uptime>,
+) -> (mpsc::SyncSender<SaveRequest>, std::thread::JoinHandle<()>) {
+    let (sender, receiver) = mpsc::sync_channel::<SaveRequest>(1);
+    let worker = std::thread::spawn(move || {
+        while let Ok(request) = receiver.recv() {
+            if let Err(error) = save_state_at(
+                state_file,
+                temp_file,
+                &request.cal,
+                request.iter,
+                &request.current,
+                &uptime,
+            ) {
+                eprintln!("[ERROR] Saving state: {error}");
+            }
+        }
+    });
+    (sender, worker)
+}
+
+fn request_save(
+    sender: &mpsc::SyncSender<SaveRequest>,
+    cal: &[u128; CALENDAR_DIGITS],
+    iter: u128,
+    current: &BigUint,
+) {
+    let request = SaveRequest {
+        cal: *cal,
+        iter,
+        current: *current,
+    };
+    match sender.try_send(request) {
+        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+        Err(mpsc::TrySendError::Disconnected(_)) => eprintln!("[ERROR] State save worker stopped"),
+    }
 }
 
 fn save_state_to(
@@ -1511,14 +1528,14 @@ fn origin_matches_host(headers: &HeaderMap) -> bool {
 }
 
 fn client_ip(request: &ServerRequest) -> String {
-    let remote = Some(request.remote.ip().to_string());
-    let trusted = remote.as_deref().is_some_and(|ip| {
+    let remote = request.remote.ip().to_string();
+    let trusted = {
         std::env::var("TRUSTED_PROXY")
             .ok()
-            .is_some_and(|list| list.split(',').map(str::trim).any(|trusted| trusted == ip))
-    });
+            .is_some_and(|list| list.split(',').map(str::trim).any(|trusted| trusted == remote))
+    };
     if !trusted {
-        return remote.unwrap_or_else(|| "unknown".into());
+        return remote;
     }
     let headers = request.headers();
     let forwarded = headers
@@ -1526,10 +1543,7 @@ fn client_ip(request: &ServerRequest) -> String {
         .and_then(|header| header.to_str().ok())
         .map(|value| value.split(',').next_back().unwrap_or_default().trim())
         .filter(|value| value.parse::<std::net::IpAddr>().is_ok());
-    forwarded
-        .map(str::to_string)
-        .or(remote)
-        .unwrap_or_else(|| "unknown".into())
+    forwarded.map(str::to_string).unwrap_or(remote)
 }
 
 fn check_account_attempt(db: &Arc<std::sync::Mutex<rusqlite::Connection>>, ip: &str) -> bool {
@@ -1635,7 +1649,7 @@ fn token_hash(headers: &HeaderMap) -> Option<String> {
 
 fn salt_bytes(salt: &str) -> Vec<u8> {
     salt.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .filter_map(|pair| {
             std::str::from_utf8(pair)
                 .ok()
@@ -1794,10 +1808,10 @@ fn save_vote(
 ) -> rusqlite::Result<(i64, i64)> {
     let mut conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some((id, token)) = auth {
-        if !session_valid(&tx, id, token)? {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
+    if let Some((id, token)) = auth
+        && !session_valid(&tx, id, token)?
+    {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM comments WHERE id = ?1)",
@@ -2143,10 +2157,9 @@ async fn axum_request(
         }
     };
     let (parts, body) = request.into_parts();
-    let limit = if parts.method == Method::POST
-        && parts.uri.path_and_query().map(|v| v.as_str()) == Some("/api/comments")
-    {
-        16_384
+    let is_comment_post = parts.method == Method::POST && parts.uri.path() == "/api/comments";
+    let limit = if is_comment_post {
+        MAX_COMMENT_REQUEST_BYTES
     } else {
         2048
     };
@@ -2255,7 +2268,7 @@ fn handle_request(
 ) -> Response {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let account = match session_account(&comments_db, request.headers()) {
+    let account = match session_account(comments_db, request.headers()) {
         Ok(account) => account,
         Err(_) => {
             return Response::builder()
@@ -2270,7 +2283,7 @@ fn handle_request(
         if url.split('?').next() == Some("/api/account") {
             (200, "application/json; charset=utf-8", serde_json::to_vec(&serde_json::json!({"nickname": account.as_ref().map(|(_, nickname)| nickname)})).unwrap())
         } else {
-            response(&url, &snapshot, &db, &comments_db, &uptime)
+            response(&url, snapshot, db, comments_db, uptime)
         }
     } else if method == Method::POST
         && (url == "/api/account/register" || url == "/api/account/login")
@@ -2282,7 +2295,7 @@ fn handle_request(
                 "application/json; charset=utf-8",
                 b"{\"error\":\"invalid_origin\"}".to_vec(),
             )
-        } else if !check_account_attempt(&comments_db, &ip) {
+        } else if !check_account_attempt(comments_db, &ip) {
             (
                 429,
                 "application/json; charset=utf-8",
@@ -2430,7 +2443,7 @@ fn handle_request(
                 "application/json; charset=utf-8",
                 b"{\"error\":\"invalid_origin\"}".to_vec(),
             )
-        } else if !check_account_attempt(&comments_db, &ip) {
+        } else if !check_account_attempt(comments_db, &ip) {
             (
                 429,
                 "application/json; charset=utf-8",
@@ -2455,12 +2468,11 @@ fn handle_request(
                             let conn = comments_db
                                 .lock()
                                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                            let credentials = conn.query_row(
+                            conn.query_row(
                             "SELECT password_salt, password_hash FROM accounts WHERE id = ?1",
                             [account_id],
                             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                        ).optional()?;
-                            credentials
+                        ).optional()?
                         };
                         let Some((salt_hex, expected)) = credentials else {
                             return Ok(false);
@@ -2537,7 +2549,7 @@ fn handle_request(
                 "application/json; charset=utf-8",
                 b"{\"error\":\"invalid_origin\"}".to_vec(),
             )
-        } else if !check_account_attempt(&comments_db, &ip) {
+        } else if !check_account_attempt(comments_db, &ip) {
             (
                 429,
                 "application/json; charset=utf-8",
@@ -2572,7 +2584,7 @@ fn handle_request(
                             .and_then(|(salt_hex, expected)| {
                                 let salt: Vec<u8> = salt_hex
                                     .as_bytes()
-                                    .chunks_exact(2)
+                                    .as_chunks::<2>().0.iter()
                                     .filter_map(|pair| {
                                         std::str::from_utf8(pair)
                                             .ok()
@@ -2645,17 +2657,26 @@ fn handle_request(
             let mut raw = Vec::new();
             let parsed = request
                 .as_reader()
-                .take(16_384)
+                .take((MAX_COMMENT_REQUEST_BYTES + 1) as u64)
                 .read_to_end(&mut raw)
                 .is_ok()
                 .then(|| serde_json::from_slice::<CommentInput>(&raw).ok())
                 .flatten();
             let result = parsed.and_then(|input| {
-                (!input.message.trim().is_empty() && input.message.chars().count() <= 4000)
+                (!input.message.trim().is_empty() && input.message.len() <= MAX_COMMENT_BYTES)
                     .then_some(input)
             });
             match result {
                 Some(input) => {
+                    if comment_filter::is_low_entropy(&input.message) {
+                        return Response::builder()
+                            .status(400)
+                            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                            .body(Body::from(
+                                serde_json::json!({"error": LOW_ENTROPY_ERROR}).to_string(),
+                            ))
+                            .unwrap();
+                    }
                     let expected_matches = match &input.expected_nickname {
                         serde_json::Value::Bool(false) => true,
                         serde_json::Value::Null => account.is_none(),
@@ -2724,7 +2745,7 @@ fn handle_request(
                         };
                         let hash = token_hash(request.headers());
                         match save_comment(
-                            &comments_db,
+                            comments_db,
                             &comment,
                             &ip,
                             now,
@@ -2796,7 +2817,7 @@ fn handle_request(
                     let auth = account
                         .as_ref()
                         .and_then(|(id, _)| hash.as_deref().map(|hash| (*id, hash)));
-                    match save_vote(&comments_db, &vote, auth) {
+                    match save_vote(comments_db, &vote, auth) {
                         Ok((upvotes, downvotes)) => (
                             200,
                             "application/json; charset=utf-8",
@@ -2911,13 +2932,11 @@ fn checker_process(address: &str, erdos_strauss: bool) {
             }
         };
 
-    let mut updates = loop {
-        match TcpStream::connect(address) {
-            Ok(stream) => break stream,
-            Err(error) => {
-                eprintln!("[ERROR] Connecting to HTTP process: {error}");
-                std::process::exit(1);
-            }
+    let mut updates = match TcpStream::connect(address) {
+        Ok(stream) => stream,
+        Err(error) => {
+            eprintln!("[ERROR] Connecting to HTTP process: {error}");
+            std::process::exit(1);
         }
     };
 
@@ -2925,6 +2944,7 @@ fn checker_process(address: &str, erdos_strauss: bool) {
         previous_nanos,
         started,
     });
+    let (save_sender, save_worker) = start_save_worker(state_file, temp_file, Arc::clone(&uptime));
     let snapshot = Arc::new(RwLock::new(Snapshot::new(&cal, start_iter, &current)));
     send_checker_update(
         &mut updates,
@@ -2935,10 +2955,10 @@ fn checker_process(address: &str, erdos_strauss: bool) {
 
     let mut engine = if erdos_strauss {
         println!("[INFO] Checker engine: Erdos-Strauss");
-        Engine::ErdosStrauss(erdos_strauss::ErdosStraussEngine::new(&current))
+        Engine::erdos_strauss(&current)
     } else {
         println!("[INFO] Checker engine: Collatz");
-        Engine::Collatz(CollatzEngine::new(&current))
+        Engine::collatz(&current)
     };
     let engine_name = if erdos_strauss {
         "Erdos-Strauss"
@@ -2963,6 +2983,7 @@ fn checker_process(address: &str, erdos_strauss: bool) {
     let mut last_frame = Instant::now();
     let mut last_publish = last_frame;
     let mut processed_since_frame = 0u128;
+    let mut candidates_since_save_check = 0u128;
     let mut frame_start_number = BigUint::from_limbs(current.as_slice());
     let mut speed_counts = [0u128; 10];
     let mut speed_nanos = [0u128; 10];
@@ -2979,31 +3000,19 @@ fn checker_process(address: &str, erdos_strauss: bool) {
                 batch_result = Some(Err(ArithmeticError::Interrupted));
                 break;
             }
-            let saved_cal = cal;
-            let saved_iter = start_iter;
-            let result =
-                engine.process_batch(&mut cal, &mut start_iter, &mut current, &mut |candidate| {
-                    if save_requested.load(AtomicOrdering::Relaxed)
-                        && save_requested.swap(false, AtomicOrdering::Relaxed)
-                    {
-                        if let Err(e) = save_state_at(
-                            state_file, temp_file, &saved_cal, saved_iter, candidate, &uptime,
-                        ) {
-                            eprintln!("[ERROR] Saving state: {e}");
-                        }
-                    }
-                    SHUTDOWN.load(AtomicOrdering::Relaxed)
-                });
+            let result = engine.process_batch(&mut cal, &mut start_iter, &mut current, &mut |_| {
+                candidates_since_save_check += 1;
+                SHUTDOWN.load(AtomicOrdering::Relaxed)
+            });
+            if candidates_since_save_check >= SAVE_CHECK_INTERVAL {
+                candidates_since_save_check = 0;
+                if save_requested.swap(false, AtomicOrdering::Relaxed) {
+                    request_save(&save_sender, &cal, start_iter, &current);
+                }
+            }
             match result {
                 Ok(Some((processed, tick))) => {
                     processed_since_frame = processed_since_frame.saturating_add(processed);
-                    if tick {
-                        if let Err(e) = save_state_at(
-                            state_file, temp_file, &cal, start_iter, &current, &uptime,
-                        ) {
-                            eprintln!("[ERROR] Saving state: {e}");
-                        }
-                    }
                     if tick {
                         batch_result = Some(Ok(Some((processed, tick))));
                         break;
@@ -3072,16 +3081,6 @@ fn checker_process(address: &str, erdos_strauss: bool) {
                 last_publish = now;
             }
             last_frame = now;
-        }
-
-        if save_requested.load(AtomicOrdering::Relaxed)
-            && save_requested.swap(false, AtomicOrdering::Relaxed)
-        {
-            if let Err(e) =
-                save_state_at(state_file, temp_file, &cal, start_iter, &current, &uptime)
-            {
-                eprintln!("[ERROR] Saving state: {e}");
-            }
         }
 
         let Some(result) = batch_result else {
@@ -3182,6 +3181,11 @@ fn checker_process(address: &str, erdos_strauss: bool) {
         }
     }
     drop(timer_stop);
+    drop(save_sender);
+    let _ = save_worker.join();
+    if let Err(error) = save_state_at(state_file, temp_file, &cal, start_iter, &current, &uptime) {
+        eprintln!("[ERROR] Saving final state: {error}");
+    }
 }
 
 #[cfg(target_os = "linux")]

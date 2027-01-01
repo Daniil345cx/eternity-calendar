@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::engine_common::{ArithmeticError, CALENDAR_DIGITS, MAX_NUMBER_LIMBS};
+pub(super) use crate::engine_common::{BigUint, BigUintN};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
 pub(super) const CYCLE_DETECTION_AFTER: u64 = 10_000_000_000;
-pub(super) const MAX_LIMBS: usize = 32;
+pub(super) const MAX_LIMBS: usize = MAX_NUMBER_LIMBS;
 pub(super) const SIEVE_BITS: usize = 32;
 pub(super) const SIEVE_SIZE: usize = 1 << SIEVE_BITS;
-pub(super) const CALENDAR_DIGITS: usize = 7;
 const SIEVE_CACHE_FILE: &str = "sieve_cache_packed64.bin";
 const SIEVE_CACHE_TEMP_FILE: &str = "sieve_cache_packed64.tmp";
 const SIEVE_CACHE_LOCK_FILE: &str = "sieve_cache_packed64.lock";
@@ -162,48 +162,11 @@ impl SieveCursor {
         if self.index == self.candidates.len() {
             self.index = 0;
             self.residue = self.candidates.residue(0);
-        } else if self.index % SIEVE_ANCHOR_INTERVAL == 0 {
+        } else if self.index.is_multiple_of(SIEVE_ANCHOR_INTERVAL) {
             self.residue = self.candidates.anchor(self.index / SIEVE_ANCHOR_INTERVAL);
         } else {
             self.residue += self.candidates.gap(self.index);
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct BigUintN<const LIMBS: usize> {
-    pub(super) limbs: [u64; LIMBS],
-    pub(super) len: usize,
-}
-impl<const LIMBS: usize> PartialEq for BigUintN<LIMBS> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-impl<const LIMBS: usize> Eq for BigUintN<LIMBS> {}
-pub(super) type BigUint = BigUintN<MAX_LIMBS>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ArithmeticError {
-    Overflow,
-    SearchLimit,
-    Interrupted,
-}
-
-impl<const LIMBS: usize> Ord for BigUintN<LIMBS> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.len.cmp(&other.len).then_with(|| {
-            self.as_slice()
-                .iter()
-                .rev()
-                .cmp(other.as_slice().iter().rev())
-        })
-    }
-}
-
-impl<const LIMBS: usize> PartialOrd for BigUintN<LIMBS> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -476,15 +439,15 @@ fn load_or_generate_sieve_candidates() -> SieveTable {
         println!("[INFO] Building sieve...");
     }
     let candidates = generate_sieve_candidates(SIEVE_BITS);
-    if lock.is_some() {
-        if let Err(error) = save_sieve_cache_atomic(
+    if lock.is_some()
+        && let Err(error) = save_sieve_cache_atomic(
             cache_path,
             Path::new(SIEVE_CACHE_TEMP_FILE),
             SIEVE_BITS,
             &candidates,
-        ) {
-            eprintln!("Warning: cannot save sieve cache: {error}");
-        }
+        )
+    {
+        eprintln!("Warning: cannot save sieve cache: {error}");
     }
     candidates
 }
@@ -528,7 +491,7 @@ pub(super) fn generate_sieve_candidates(sieve_bits: usize) -> SieveTable {
             } else {
                 let gap = residue - previous;
                 assert!(
-                    gap % 4 == 0 && gap / 4 <= 511,
+                    gap.is_multiple_of(4) && gap / 4 <= 511,
                     "sieve candidate gap exceeds encoding"
                 );
                 gap / 4
@@ -637,8 +600,10 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
         checksum.update(&*bytes);
         data.extend(
             bytes
-                .chunks_exact(8)
-                .map(|word| u64::from_le_bytes(word.try_into().unwrap())),
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&word| u64::from_le_bytes(word)),
         );
     }
     let mut stored_checksum = [0u8; SIEVE_CACHE_CHECKSUM_SIZE as usize];

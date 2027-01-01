@@ -163,6 +163,25 @@ Deno.test("posts and replies send explicit identity and handle server identity c
   if (app.updates() !== 2) throw Error("account display was not refreshed after rejection");
 });
 
+Deno.test("comment spam rejection preserves the server message", async () => {
+  const postSource = source.slice(source.indexOf("async function postComment"), source.indexOf('\n$("comment-form").addEventListener'));
+  const expected = "Извините, фильтры вечности посчитали данный комментарий спамом, т.к. у него крайне низкая энтропия";
+  const post = new Function("fetch", `
+    let account = null;
+    async function updateAccount() {}
+    ${postSource}
+    return postComment;
+  `)(async (url) => url === "/api/account"
+    ? { ok: true, json: async () => ({ nickname: null }) }
+    : { ok: false, status: 400, json: async () => ({ error: expected }) });
+  try {
+    await post({ message: "repetitive" });
+    throw Error("accepted spam comment");
+  } catch (error) {
+    if (error.message !== expected) throw error;
+  }
+});
+
 Deno.test("vote uses server counts and leaves state untouched on invalid responses", async () => {
   const voteSource = source.slice(source.indexOf("async function submitCommentVote"), source.indexOf("\nfunction renderComments"));
   const stored = new Map();

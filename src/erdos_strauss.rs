@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::collatz::{ArithmeticError, BigUint, BigUintN, CALENDAR_DIGITS};
+use crate::engine_common::{ArithmeticError, BigUint, BigUintN, CALENDAR_DIGITS, MAX_NUMBER_LIMBS};
 use std::sync::OnceLock;
 
 const MODULUS: u64 = 802_241_960_520;
 const SEG_LEN: u64 = 4_084_080;
 const BASE_RESIDUES: [usize; 6] = [1, 121, 169, 289, 361, 529];
 const SMALL_PRIMES: [u64; 10] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
+const SEGMENT_PRIMES: &[u64] = &[11, 13, 17, 19, 23, 29, 31];
 const PRIMES_UNDER_256: [u64; 54] = [
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
     101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
@@ -32,7 +33,7 @@ impl EsBigUint {
         Ok(Self::from_limbs(value.as_slice()))
     }
     fn copy_to_shared(&self, out: &mut BigUint) {
-        out.limbs = [0; crate::collatz::MAX_LIMBS];
+        out.limbs = [0; MAX_NUMBER_LIMBS];
         out.limbs[..self.len].copy_from_slice(self.as_slice());
         out.len = self.len;
     }
@@ -46,11 +47,11 @@ impl EsBigUint {
         }
         let mut out = *self;
         let mut carry = 0u128;
-        for i in 0..ES_LIMBS {
+        for (i, limb) in out.limbs.iter_mut().enumerate() {
             let lhs = self.as_slice().get(i).copied().unwrap_or(0);
             let rhs = rhs.as_slice().get(i).copied().unwrap_or(0);
             let sum = lhs as u128 + rhs as u128 + carry;
-            out.limbs[i] = sum as u64;
+            *limb = sum as u64;
             carry = sum >> 64;
         }
         if carry != 0 {
@@ -107,6 +108,7 @@ pub(super) struct ErdosStraussEngine {
     next_divisor_residues: Vec<(u64, u64)>,
     p_powers: Vec<u64>,
     factors: Vec<(u64, u32)>,
+    divisors: Vec<u128>,
     index: usize,
     segment_start: u64,
     next_residue: u64,
@@ -137,6 +139,7 @@ impl ErdosStraussEngine {
             next_divisor_residues: Vec::with_capacity(DIVISOR_STACK_CAPACITY),
             p_powers: Vec::with_capacity(65),
             factors: Vec::with_capacity(64),
+            divisors: Vec::new(),
             index,
             segment_start,
             next_residue,
@@ -250,6 +253,7 @@ impl ErdosStraussEngine {
                         &mut self.next_divisor_residues,
                         &mut self.p_powers,
                         &mut self.factors,
+                        &mut self.divisors,
                     ) {
                         Ok(false) => {
                             self.number.copy_to_shared(current);
@@ -315,14 +319,16 @@ fn locate_candidate(residue: u64, first_candidate: u64, deltas: &[u32]) -> (usiz
 
 #[inline(always)]
 fn has_stream_factor(n: &EsBigUint) -> bool {
-    let small_factor = if n.len == 1 {
-        gcd(n.limbs[0], STREAM_SMALL_PRIME_PRODUCT) > 1
-    } else {
-        [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
-            .iter()
-            .any(|&prime| n.rem_u64(prime) == 0)
-    };
-    small_factor
+    if n.len == 1 {
+        let value = n.limbs[0];
+        return gcd(value, STREAM_SMALL_PRIME_PRODUCT) > 1
+            || gcd(value % 61_488_978_258_849_141, 61_488_978_258_849_141) > 1
+            || gcd(value % 66_208_308_895_829, 66_208_308_895_829) > 1
+            || gcd(value % 56_609_819, 56_609_819) > 1;
+    }
+    [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
+        .iter()
+        .any(|&prime| n.rem_u64(prime) == 0)
         || gcd(n.rem_u64(61_488_978_258_849_141), 61_488_978_258_849_141) > 1
         || gcd(n.rem_u64(66_208_308_895_829), 66_208_308_895_829) > 1
         || gcd(n.rem_u64(56_609_819), 56_609_819) > 1
@@ -350,7 +356,7 @@ fn generate_segment_into(
     for base in BASE_RESIDUES {
         keep.fill(true);
         let first = segment_start + ((base as u64 + 840 - segment_start % 840) % 840);
-        for p in [11u64, 13, 17, 19, 23, 29, 31] {
+        for &p in SEGMENT_PRIMES {
             mark_congruence(keep, first, 840, p, 0);
         }
         for &(b, forbidden) in pairs {
@@ -381,34 +387,17 @@ fn generate_segment_into(
 }
 
 fn mark_congruence(keep: &mut [bool], first: u64, step: u64, modulus: u64, target: u64) {
-    mark_congruence_from(keep, first, step, modulus, target, 0);
-}
-
-fn mark_congruence_from(
-    keep: &mut [bool],
-    first: u64,
-    step: u64,
-    modulus: u64,
-    target: u64,
-    minimum: u64,
-) {
     let g = gcd(step, modulus);
     let rhs = (target + modulus - first % modulus) % modulus;
-    if rhs % g != 0 {
+    if !rhs.is_multiple_of(g) {
         return;
     }
     let reduced_mod = modulus / g;
     let reduced_step = step / g;
     let reduced_rhs = rhs / g;
     let inverse = inverse_mod(reduced_step % reduced_mod, reduced_mod);
-    let mut start = ((reduced_rhs as u128 * inverse as u128) % reduced_mod as u128) as usize;
+    let start = ((reduced_rhs as u128 * inverse as u128) % reduced_mod as u128) as usize;
     let stride = reduced_mod as usize;
-    if minimum > first {
-        let min_index = minimum.saturating_sub(first).div_ceil(step) as usize;
-        if start < min_index {
-            start += (min_index - start).div_ceil(stride) * stride;
-        }
-    }
     for index in (start..keep.len()).step_by(stride.max(1)) {
         keep[index] = false;
     }
@@ -433,9 +422,7 @@ fn first_segment_candidate(segment_start: u64) -> u64 {
         for base in BASE_RESIDUES {
             let candidate = start + ((base as u64 + 840 - start % 840) % 840);
             if candidate < best
-                && [11u64, 13, 17, 19, 23, 29, 31]
-                    .iter()
-                    .all(|p| candidate % p != 0)
+                && SEGMENT_PRIMES.iter().all(|p| !candidate.is_multiple_of(*p))
                 && !mordell_filter(candidate, pairs)
             {
                 best = candidate;
@@ -533,9 +520,10 @@ fn decompose_big(
     next: &mut Vec<(u64, u64)>,
     p_powers: &mut Vec<u64>,
     factors: &mut Vec<(u64, u32)>,
+    divisors: &mut Vec<u128>,
 ) -> Result<bool, ArithmeticError> {
     if p.len == 1 {
-        return decompose_u64_deep(p.limbs[0]);
+        return decompose_u64_deep(p.limbs[0], divisors);
     }
     if p.limbs[0] & 3 == 3 {
         return Ok(true);
@@ -560,11 +548,11 @@ fn decompose_big(
             for p_power in 0..=2u32 {
                 let p_factor_mod_m = p_mod_m.pow(p_power) % m;
                 let d_mod_m = d0_mod_m * p_factor_mod_m % m;
-                if (q_mod_m + d_mod_m) % m != 0 {
+                if !(q_mod_m + d_mod_m).is_multiple_of(m) {
                     continue;
                 }
                 let quotient_mod_m = (p_mod_m.pow(2 - p_power) % m) * x_sq_div_d0_mod_m % m;
-                if (q_mod_m + quotient_mod_m) % m == 0 {
+                if (q_mod_m + quotient_mod_m).is_multiple_of(m) {
                     return Ok(true);
                 }
             }
@@ -595,8 +583,7 @@ fn enumerate_divisor_residues(
                 .saturating_mul(p_powers.len())
                 .saturating_sub(next.capacity()),
         );
-        for index in 0..old_len {
-            let (d_mod, quotient_mod) = divisor_residues[index];
+        for &(d_mod, quotient_mod) in divisor_residues.iter() {
             for d_exp in 0..=(2 * exponent as usize) {
                 next.push((
                     d_mod * p_powers[d_exp] % m,
@@ -618,7 +605,7 @@ fn is_prime_u64(n: u64) -> bool {
         if n == p {
             return true;
         }
-        if n % p == 0 {
+        if n.is_multiple_of(p) {
             return false;
         }
     }
@@ -662,24 +649,33 @@ fn mod_pow(mut base: u64, mut exp: u64, modulus: u64) -> u64 {
 
 #[cfg(test)]
 fn decompose_u64(p: u64) -> Result<bool, ArithmeticError> {
-    decompose_u64_deep(p)
+    decompose_u64_deep(p, &mut Vec::new())
 }
 
-fn decompose_u64_fast(p: u64, m_limit: u64) -> Result<bool, ArithmeticError> {
-    decompose_u64_with_limit(p, 3, m_limit)
+fn decompose_u64_fast(
+    p: u64,
+    m_limit: u64,
+    divisors: &mut Vec<u128>,
+) -> Result<bool, ArithmeticError> {
+    decompose_u64_with_limit(p, 3, m_limit, divisors)
 }
 
-fn decompose_u64_deep(p: u64) -> Result<bool, ArithmeticError> {
-    match decompose_u64_fast(p, FAST_DECOMPOSITION_M_LIMIT) {
+fn decompose_u64_deep(p: u64, divisors: &mut Vec<u128>) -> Result<bool, ArithmeticError> {
+    match decompose_u64_fast(p, FAST_DECOMPOSITION_M_LIMIT, divisors) {
         Ok(true) => return Ok(true),
         Ok(false) => return Ok(false),
         Err(ArithmeticError::SearchLimit) => {}
         Err(error) => return Err(error),
     }
-    decompose_u64_with_limit(p, FAST_DECOMPOSITION_M_LIMIT + 4, 10_000_000)
+    decompose_u64_with_limit(p, FAST_DECOMPOSITION_M_LIMIT + 4, 10_000_000, divisors)
 }
 
-fn decompose_u64_with_limit(p: u64, m_start: u64, m_limit: u64) -> Result<bool, ArithmeticError> {
+fn decompose_u64_with_limit(
+    p: u64,
+    m_start: u64,
+    m_limit: u64,
+    fallback_divisors: &mut Vec<u128>,
+) -> Result<bool, ArithmeticError> {
     if p < 2 {
         return Ok(false);
     }
@@ -696,6 +692,19 @@ fn decompose_u64_with_limit(p: u64, m_start: u64, m_limit: u64) -> Result<bool, 
         let x = ((p as u128 + m as u128) / 4) as u64;
         let q = p as u128 * x as u128;
         let x_sq = x as u128 * x as u128;
+        let p_mod_m = p % m;
+        let q_mod_m = p_mod_m * (x % m) % m;
+        let p_factors = [1, p as u128, (p as u128) * (p as u128)];
+        let p_mod_powers = [1, p_mod_m, p_mod_m.pow(2) % m];
+        for power in 0..=2 {
+            if p_factors[power] <= q
+                && (q_mod_m + p_mod_powers[power]).is_multiple_of(m)
+                && (q_mod_m + p_mod_powers[2 - power] * (x_sq % m as u128) as u64 % m)
+                    .is_multiple_of(m)
+            {
+                return Ok(true);
+            }
+        }
         let (factors, factor_count) = factor_u64_small(x);
         let mut divisors = [0u128; DIVISOR_STACK_CAPACITY];
         divisors[0] = 1;
@@ -728,30 +737,35 @@ fn decompose_u64_with_limit(p: u64, m_start: u64, m_limit: u64) -> Result<bool, 
             }
         }
         if overflowed {
-            if decompose_u64_divisor_fallback(p, m, x, x_sq, q, &factors[..factor_count])? {
+            if decompose_u64_divisor_fallback(
+                p,
+                m,
+                x,
+                x_sq,
+                q,
+                &factors[..factor_count],
+                fallback_divisors,
+            )? {
                 return Ok(true);
             }
             continue;
         }
-        let q_mod_m = (p % m) * (x % m) % m;
         for &d0 in &divisors[..divisor_count] {
-            for p_power in 0..=2u32 {
-                let Some(p_factor) = (p as u128).checked_pow(p_power) else {
-                    continue;
-                };
+            for p_power in 0..=2 {
+                let p_factor = p_factors[p_power];
                 let Some(d) = d0.checked_mul(p_factor) else {
                     continue;
                 };
                 if d > q {
                     continue;
                 }
-                if (q_mod_m + (d % m as u128) as u64) % m != 0 {
+                if !(q_mod_m + (d % m as u128) as u64).is_multiple_of(m) {
                     continue;
                 }
                 let x_sq_div_d0 = x_sq / d0;
                 let q_sq_div_d_mod_m =
-                    ((p % m).pow(2 - p_power) % m) * ((x_sq_div_d0 % m as u128) as u64) % m;
-                if (q_mod_m + q_sq_div_d_mod_m) % m == 0 {
+                    p_mod_powers[2 - p_power] * ((x_sq_div_d0 % m as u128) as u64) % m;
+                if (q_mod_m + q_sq_div_d_mod_m).is_multiple_of(m) {
                     return Ok(true);
                 }
             }
@@ -768,8 +782,10 @@ fn decompose_u64_divisor_fallback(
     x_sq: u128,
     q: u128,
     factors: &[(u64, u32)],
+    divisors: &mut Vec<u128>,
 ) -> Result<bool, ArithmeticError> {
-    let mut divisors = vec![1u128];
+    divisors.clear();
+    divisors.push(1);
     for &(prime, exponent) in factors {
         let old_len = divisors.len();
         let mut power = 1u128;
@@ -786,7 +802,7 @@ fn decompose_u64_divisor_fallback(
         }
     }
     let q_mod_m = (p % m) * (x % m) % m;
-    for d0 in divisors {
+    for &d0 in divisors.iter() {
         let x_sq_div_d0 = x_sq / d0;
         for p_power in 0..=2u32 {
             let Some(p_factor) = (p as u128).checked_pow(p_power) else {
@@ -795,12 +811,12 @@ fn decompose_u64_divisor_fallback(
             let Some(d) = d0.checked_mul(p_factor) else {
                 continue;
             };
-            if d > q || (q_mod_m + (d % m as u128) as u64) % m != 0 {
+            if d > q || !(q_mod_m + (d % m as u128) as u64).is_multiple_of(m) {
                 continue;
             }
             let quotient_mod_m =
                 ((p % m).pow(2 - p_power) % m) * ((x_sq_div_d0 % m as u128) as u64) % m;
-            if (q_mod_m + quotient_mod_m) % m == 0 {
+            if (q_mod_m + quotient_mod_m).is_multiple_of(m) {
                 return Ok(true);
             }
         }
@@ -810,11 +826,12 @@ fn decompose_u64_divisor_fallback(
 
 fn factor_u64_small(n: u64) -> ([(u64, u32); 16], usize) {
     let mut factors = [(0u64, 0u32); 16];
-    let mut prime_factors = Vec::with_capacity(64);
-    factor_u64_rho(n, &mut prime_factors);
-    prime_factors.sort_unstable();
+    let mut prime_factors = [0; 64];
+    let mut prime_count = 0;
+    factor_u64_rho(n, &mut prime_factors, &mut prime_count);
+    prime_factors[..prime_count].sort_unstable();
     let mut len = 0;
-    for prime in prime_factors {
+    for &prime in &prime_factors[..prime_count] {
         if len > 0 && factors[len - 1].0 == prime {
             factors[len - 1].1 += 1;
         } else {
@@ -843,10 +860,11 @@ fn factor_big_small(n: EsBigUint, factors: &mut Vec<(u64, u32)>) -> EsBigUint {
     if residual.len == 1 {
         let value = residual.limbs[0];
         if value > 1 && !is_prime_u64(value) {
-            let mut small = Vec::new();
-            factor_u64_rho(value, &mut small);
-            small.sort_unstable();
-            for prime in small {
+            let mut small = [0; 64];
+            let mut small_count = 0;
+            factor_u64_rho(value, &mut small, &mut small_count);
+            small[..small_count].sort_unstable();
+            for &prime in &small[..small_count] {
                 if let Some((_, exponent)) = factors.iter_mut().find(|(p, _)| *p == prime) {
                     *exponent += 1;
                 } else {
@@ -859,19 +877,21 @@ fn factor_big_small(n: EsBigUint, factors: &mut Vec<(u64, u32)>) -> EsBigUint {
     residual
 }
 
-fn factor_u64_rho(n: u64, factors: &mut Vec<u64>) {
+fn factor_u64_rho(n: u64, factors: &mut [u64; 64], len: &mut usize) {
     if n == 1 {
         return;
     }
     for &prime in &PRIMES_UNDER_256 {
-        if n != prime && n % prime == 0 {
-            factors.push(prime);
-            factor_u64_rho(n / prime, factors);
+        if n != prime && n.is_multiple_of(prime) {
+            factors[*len] = prime;
+            *len += 1;
+            factor_u64_rho(n / prime, factors, len);
             return;
         }
     }
     if is_prime_u64(n) {
-        factors.push(n);
+        factors[*len] = n;
+        *len += 1;
         return;
     }
     let mut c = 1u64;
@@ -884,8 +904,8 @@ fn factor_u64_rho(n: u64, factors: &mut Vec<u64>) {
             divisor = gcd(x.abs_diff(y), n);
         }
         if divisor != n {
-            factor_u64_rho(divisor, factors);
-            factor_u64_rho(n / divisor, factors);
+            factor_u64_rho(divisor, factors, len);
+            factor_u64_rho(n / divisor, factors, len);
             return;
         }
         c = c.wrapping_add(1);
@@ -970,7 +990,7 @@ mod tests {
         generate_segment_into(0, test_len, &mut generated, &mut keep);
         let direct: Vec<u64> = (0..test_len)
             .filter(|r| BASE_RESIDUES.contains(&(*r as usize % 840)))
-            .filter(|r| [11u64, 13, 17, 19, 23, 29, 31].iter().all(|p| r % p != 0))
+            .filter(|r| SEGMENT_PRIMES.iter().all(|p| r % p != 0))
             .filter(|r| !mordell_filter(*r, MORDELL_PAIRS.get_or_init(mordell_pairs)))
             .collect();
         let mut reconstructed = Vec::with_capacity(generated.len());
@@ -989,7 +1009,7 @@ mod tests {
         let pairs = MORDELL_PAIRS.get_or_init(mordell_pairs);
         let allowed = |r: u64| {
             BASE_RESIDUES.contains(&(r as usize % 840))
-                && [11u64, 13, 17, 19, 23, 29, 31].iter().all(|p| r % p != 0)
+                && SEGMENT_PRIMES.iter().all(|p| !r.is_multiple_of(*p))
                 && !mordell_filter(r, pairs)
         };
         for start in [0, SEG_LEN - 1000, SEG_LEN, MODULUS - 1000, MODULUS] {
@@ -1160,8 +1180,16 @@ mod tests {
             let mut b = Vec::new();
             let mut powers = Vec::new();
             let mut factors = Vec::new();
+            let mut divisors = Vec::new();
             assert_eq!(
-                decompose_big(&value, &mut a, &mut b, &mut powers, &mut factors),
+                decompose_big(
+                    &value,
+                    &mut a,
+                    &mut b,
+                    &mut powers,
+                    &mut factors,
+                    &mut divisors
+                ),
                 Ok(true),
                 "limbs={len}"
             );
@@ -1175,8 +1203,16 @@ mod tests {
         let mut b = Vec::new();
         let mut powers = Vec::new();
         let mut factors = Vec::new();
+        let mut divisors = Vec::new();
         assert_eq!(
-            decompose_big(&value, &mut a, &mut b, &mut powers, &mut factors),
+            decompose_big(
+                &value,
+                &mut a,
+                &mut b,
+                &mut powers,
+                &mut factors,
+                &mut divisors
+            ),
             Ok(true)
         );
     }
@@ -1203,6 +1239,27 @@ mod tests {
         let value = 1_000_003u64 * 1_000_033;
         let (factors, count) = factor_u64_small(value);
         assert_eq!(&factors[..count], &[(1_000_003, 1), (1_000_033, 1)]);
+        let (factors, count) = factor_u64_small(1u64 << 63);
+        assert_eq!(&factors[..count], &[(2, 63)]);
+    }
+
+    #[test]
+    fn divisor_stack_overflow_uses_reusable_fallback() {
+        let p = 1_361_357u64;
+        let x = p.div_ceil(4);
+        let (factors, count) = factor_u64_small(x);
+        let divisor_count: usize = factors[..count]
+            .iter()
+            .map(|&(_, exponent)| 2 * exponent as usize + 1)
+            .product();
+        assert_eq!(divisor_count, 1_215);
+        assert!(divisor_count > DIVISOR_STACK_CAPACITY);
+        let mut divisors = Vec::new();
+        assert_eq!(decompose_u64_with_limit(p, 3, 3, &mut divisors), Ok(true));
+        assert_eq!(divisors.len(), divisor_count);
+        let capacity = divisors.capacity();
+        assert_eq!(decompose_u64_with_limit(p, 3, 3, &mut divisors), Ok(true));
+        assert_eq!(divisors.capacity(), capacity);
     }
 
     #[test]
@@ -1246,19 +1303,30 @@ mod tests {
     #[ignore]
     fn benchmark_candidate_stages() {
         let start_number = 6_418_668_908_089u64;
-        let mut current = BigUint::from_u128(start_number as u128);
-        let mut engine = ErdosStraussEngine::new(&current);
-        let mut samples = Vec::new();
-        let mut cal = [0; CALENDAR_DIGITS];
-        let mut iter = 0;
-        while samples.len() < 5000 {
-            let value = engine.next_residue;
-            let distance = (value + MODULUS - engine.residue) % MODULUS;
-            let n = engine.number.limbs[0] + distance;
-            samples.push(n);
-            engine
-                .process_batch(&mut cal, &mut iter, &mut current)
-                .unwrap();
+        let mut engine = ErdosStraussEngine::new(&BigUint::from_u128(start_number as u128));
+        let mut candidate = start_number
+            + (engine.next_residue + MODULUS - engine.residue) % MODULUS;
+        let mut samples = Vec::with_capacity(300_000);
+        let mut segments = 0;
+        while samples.len() < samples.capacity() {
+            if engine.index == engine.deltas.len() {
+                engine.segment_start += SEG_LEN.min(MODULUS - engine.segment_start);
+                if engine.segment_start == MODULUS {
+                    engine.segment_start = 0;
+                }
+                generate_segment_into(
+                    engine.segment_start,
+                    SEG_LEN.min(MODULUS - engine.segment_start),
+                    &mut engine.deltas,
+                    &mut engine.keep_buf,
+                );
+                engine.index = 0;
+                segments += 1;
+                continue;
+            }
+            samples.push(candidate);
+            candidate += engine.deltas[engine.index] as u64;
+            engine.index += 1;
         }
         let start = std::time::Instant::now();
         let survivors: Vec<_> = samples
@@ -1275,12 +1343,15 @@ mod tests {
             .collect();
         let primality_time = start.elapsed();
         let start = std::time::Instant::now();
+        let mut divisors = Vec::new();
         for &p in &primes {
-            assert!(decompose_u64_deep(p).unwrap());
+            assert!(decompose_u64_deep(p, &mut divisors).unwrap());
         }
         eprintln!(
-            "candidates {}, survivors {}, primes {}; filter {:?}, primality {:?}, decomposition {:?}",
+            "candidates {}, span {}, segment transitions {}, survivors {}, primes {}; filter {:?}, primality {:?}, decomposition {:?}",
             samples.len(),
+            candidate - start_number,
+            segments,
             survivors.len(),
             primes.len(),
             filter_time,
@@ -1288,45 +1359,42 @@ mod tests {
             start.elapsed()
         );
     }
-}
-
-#[cfg(test)]
-fn generate_test_segment(start: u64, modulus: u64) -> Vec<u32> {
-    let residues: Vec<u64> = (0..modulus)
-        .filter(|r| BASE_RESIDUES.contains(&(*r as usize)))
-        .collect();
-    let mut deltas = Vec::with_capacity(residues.len());
-    for i in 0..residues.len() {
-        let next = if i + 1 == residues.len() {
-            start + modulus + BASE_RESIDUES[0] as u64
-        } else {
-            residues[i + 1]
-        };
-        deltas.push((next - residues[i]) as u32);
-    }
-    deltas
-}
-
-#[cfg(test)]
-fn mordell_pairs_unreduced() -> Vec<(u64, u64)> {
-    let mut divisors = vec![1u64];
-    for p in SMALL_PRIMES {
-        let old_len = divisors.len();
-        for i in 0..old_len {
-            divisors.push(divisors[i] * p);
+    fn generate_test_segment(start: u64, modulus: u64) -> Vec<u32> {
+        let residues: Vec<u64> = (0..modulus)
+            .filter(|r| BASE_RESIDUES.contains(&(*r as usize)))
+            .collect();
+        let mut deltas = Vec::with_capacity(residues.len());
+        for i in 0..residues.len() {
+            let next = if i + 1 == residues.len() {
+                start + modulus + BASE_RESIDUES[0] as u64
+            } else {
+                residues[i + 1]
+            };
+            deltas.push((next - residues[i]) as u32);
         }
+        deltas
     }
-    let mut pairs = Vec::new();
-    for &m in &divisors {
-        if m > 1 && m % 4 == 3 {
-            for &b in &divisors {
-                if b > 1 && b % m == m - 1 {
-                    pairs.push((b, (b - m % b) % b));
+
+    fn mordell_pairs_unreduced() -> Vec<(u64, u64)> {
+        let mut divisors = vec![1u64];
+        for p in SMALL_PRIMES {
+            let old_len = divisors.len();
+            for i in 0..old_len {
+                divisors.push(divisors[i] * p);
+            }
+        }
+        let mut pairs = Vec::new();
+        for &m in &divisors {
+            if m > 1 && m % 4 == 3 {
+                for &b in &divisors {
+                    if b > 1 && b % m == m - 1 {
+                        pairs.push((b, (b - m % b) % b));
+                    }
                 }
             }
         }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
     }
-    pairs.sort_unstable();
-    pairs.dedup();
-    pairs
 }
