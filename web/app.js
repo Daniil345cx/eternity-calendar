@@ -568,7 +568,7 @@ function applyLanguage() {
   $("about-title").textContent = t.about;
   const paragraphs = $("about-dialog").querySelectorAll("p");
   [t.what.replace("не в том чтобы", "не в том, чтобы"), t.about1, t.about2, t.about3, t.about4].forEach((value, i) => { paragraphs[i].textContent = value; });
-  setText("about-close", t.close);
+  $("about-close").setAttribute("aria-label", t.closeDialog);
   $("about-open").textContent = t.about;
   $("sync-time").textContent = `${t.sync}: ${state ? formatDate(new Date()) : t.waiting.toLowerCase()}`;
   setText("dialog-close", "×");

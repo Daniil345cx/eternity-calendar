@@ -85,23 +85,24 @@ a:focus-visible,
 }
 .topbar-start {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: max-content max-content;
   align-items: center;
   gap: 12px;
 }
 .topbar-start > button,
 .topbar-start > select {
-  width: 100%;
   height: 44px;
 }
 .topbar-start > button {
-  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 12px;
 }
 .topbar button {
   justify-self: start;
 }
-.topbar button,
-#about-close {
+.topbar button {
   border: 1px solid #e6e2d9;
   background: #e6e2d9;
   color: #171719;
@@ -432,9 +433,23 @@ dialog h2 {
 .dialog-date {
   color: #bcbcb8;
 }
-#about-close {
-  margin-top: 10px;
+.about-header {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) 40px;
+  align-items: center;
+  margin-bottom: 20px;
 }
+#about-title { grid-column: 2; text-align: center; margin: 0; }
+#about-close {
+  grid-column: 3;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: 32px/1 Georgia,serif;
+  cursor: pointer;
+}
+#about-close:focus-visible { outline: 3px solid #e8d8ae; outline-offset: 4px; }
 @media (max-width:850px) {
   .panels {
     grid-template-columns: 1fr;

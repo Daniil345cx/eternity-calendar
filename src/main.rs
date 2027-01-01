@@ -709,8 +709,8 @@ mod tests {
     }
 
     #[test]
-    fn sieve_jump_matches_32_classic_steps() {
-        const TEST_BITS: usize = 32;
+    fn sieve_jump_matches_classic_steps() {
+        const TEST_BITS: usize = SIEVE_BITS;
         let candidates = sieve_candidates();
         for index in (0..candidates.len()).step_by(4093) {
             let residue = candidates.residue(index) as usize;
@@ -917,9 +917,8 @@ mod tests {
         let valid_cache = fs::read(&path).unwrap();
         for index in [0, candidates.len() / 2, candidates.len() - 1] {
             let mut missing_entry = valid_cache.clone();
-            let anchor_bytes = candidates.anchors.len() * 4;
-            let start = SIEVE_CACHE_HEADER_SIZE as usize + anchor_bytes + index * 10;
-            missing_entry.drain(start..start + 10);
+            let start = SIEVE_CACHE_HEADER_SIZE as usize + (index + index / 256 + 1) * 8;
+            missing_entry.drain(start..start + 8);
             missing_entry[16..24].copy_from_slice(&((candidates.len() - 1) as u64).to_le_bytes());
             fs::write(&path, missing_entry).unwrap();
             assert!(load_sieve_cache(&path, 8).is_none(), "index={index}");
@@ -945,7 +944,7 @@ mod tests {
 
     #[test]
     fn full_size_sieve_cache_loads_when_present() {
-        let path = Path::new("sieve_cache.bin");
+        let path = Path::new("sieve_cache_packed64.bin");
         if path.exists() {
             let candidates = load_sieve_cache(path, SIEVE_BITS)
                 .expect("generated full-size sieve cache must validate");

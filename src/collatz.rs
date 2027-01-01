@@ -13,12 +13,13 @@ pub(super) const MAX_LIMBS: usize = 32;
 pub(super) const SIEVE_BITS: usize = 32;
 pub(super) const SIEVE_SIZE: usize = 1 << SIEVE_BITS;
 pub(super) const CALENDAR_DIGITS: usize = 7;
-const SIEVE_CACHE_FILE: &str = "sieve_cache.bin";
-const SIEVE_CACHE_TEMP_FILE: &str = "sieve_cache.tmp";
-const SIEVE_CACHE_LOCK_FILE: &str = "sieve_cache.lock";
+const SIEVE_CACHE_FILE: &str = "sieve_cache_packed64.bin";
+const SIEVE_CACHE_TEMP_FILE: &str = "sieve_cache_packed64.tmp";
+const SIEVE_CACHE_LOCK_FILE: &str = "sieve_cache_packed64.lock";
 const SIEVE_CACHE_MAGIC: [u8; 8] = *b"ETRSIEVE";
-const SIEVE_CACHE_VERSION: u32 = 4;
+const SIEVE_CACHE_VERSION: u32 = 7;
 const SIEVE_ANCHOR_INTERVAL: usize = 256;
+const MAX_SIEVE_CANDIDATES: usize = 41_347_483;
 const SIEVE_CACHE_CHECKSUM_SIZE: u64 = 32;
 pub(super) const SIEVE_CACHE_HEADER_SIZE: u64 = 24;
 pub(super) const POW3: [u64; 33] = [
@@ -61,58 +62,58 @@ static SIEVE_CANDIDATES: OnceLock<SieveTable> = OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SieveTable {
-    deltas: Box<[u16]>,
-    pub(super) anchors: Box<[u32]>,
-    pub(super) packed: Box<[u64]>,
+    // Blocks contain one anchor followed by up to 256 packed entries.
+    // Each entry contains gap/4 (9 bits), odd count minus 21 (4), and value (51).
+    data: Vec<u64>,
+    count: usize,
+    odd_offset: u32,
 }
 
 impl SieveTable {
-    fn from_parts(residues: Vec<u32>, packed: Vec<u64>) -> Self {
-        assert_eq!(residues.len(), packed.len());
-        let mut deltas = Vec::with_capacity(residues.len());
-        let mut anchors = Vec::with_capacity(residues.len().div_ceil(SIEVE_ANCHOR_INTERVAL));
-        for (index, &residue) in residues.iter().enumerate() {
-            let block_start = index / SIEVE_ANCHOR_INTERVAL * SIEVE_ANCHOR_INTERVAL;
-            if index == block_start {
-                anchors.push(residue);
-                deltas.push(0);
-            } else {
-                let gap = residue - residues[index - 1];
-                deltas.push(u16::try_from(gap).expect("sieve candidate gap exceeds u16"));
-            }
-        }
-        Self {
-            deltas: deltas.into_boxed_slice(),
-            anchors: anchors.into_boxed_slice(),
-            packed: packed.into_boxed_slice(),
-        }
-    }
-
     pub(super) fn len(&self) -> usize {
-        self.deltas.len()
+        self.count
     }
 
-    pub(super) fn residue(&self, index: usize) -> u32 {
+    fn anchor(&self, block: usize) -> u64 {
+        self.data[block * (SIEVE_ANCHOR_INTERVAL + 1)]
+    }
+
+    fn entry(&self, index: usize) -> u64 {
+        self.data[index + index / SIEVE_ANCHOR_INTERVAL + 1]
+    }
+
+    fn gap(&self, index: usize) -> u64 {
+        (self.entry(index) & 511) * 4
+    }
+
+    pub(super) fn residue(&self, index: usize) -> u64 {
         let block_start = index / SIEVE_ANCHOR_INTERVAL * SIEVE_ANCHOR_INTERVAL;
-        self.deltas[block_start + 1..index + 1].iter().fold(
-            self.anchors[index / SIEVE_ANCHOR_INTERVAL],
-            |residue, &gap| residue + gap as u32,
-        )
+        (block_start + 1..index + 1).fold(self.anchor(index / SIEVE_ANCHOR_INTERVAL), |r, i| {
+            r + self.gap(i)
+        })
     }
 
     pub(super) fn find_index(&self, residue: usize) -> usize {
-        let block = self
-            .anchors
-            .partition_point(|&anchor| anchor as usize <= residue)
-            .saturating_sub(1);
+        let blocks = self.len().div_ceil(SIEVE_ANCHOR_INTERVAL);
+        let mut lo = 0;
+        let mut hi = blocks;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.anchor(mid) as usize <= residue {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let block = lo.saturating_sub(1);
         let start = block * SIEVE_ANCHOR_INTERVAL;
         let end = (start + SIEVE_ANCHOR_INTERVAL).min(self.len());
-        let mut candidate = self.anchors[block];
+        let mut candidate = self.anchor(block);
         if candidate as usize >= residue {
             return start;
         }
         for index in start + 1..end {
-            candidate += self.deltas[index] as u32;
+            candidate += self.gap(index);
             if candidate as usize >= residue {
                 return index;
             }
@@ -121,15 +122,15 @@ impl SieveTable {
     }
 
     pub(super) fn precomputed(&self, index: usize) -> (u32, u64) {
-        let packed = self.packed[index];
-        ((packed & 0x3f) as u32, packed >> 6)
+        let packed = self.entry(index);
+        (self.odd_offset + ((packed >> 9) & 15) as u32, packed >> 13)
     }
 }
 
 pub(super) struct SieveCursor {
     pub(super) candidates: &'static SieveTable,
     pub(super) index: usize,
-    pub(super) residue: u32,
+    pub(super) residue: u64,
 }
 
 impl SieveCursor {
@@ -162,9 +163,9 @@ impl SieveCursor {
             self.index = 0;
             self.residue = self.candidates.residue(0);
         } else if self.index % SIEVE_ANCHOR_INTERVAL == 0 {
-            self.residue = self.candidates.anchors[self.index / SIEVE_ANCHOR_INTERVAL];
+            self.residue = self.candidates.anchor(self.index / SIEVE_ANCHOR_INTERVAL);
         } else {
-            self.residue += self.candidates.deltas[self.index] as u32;
+            self.residue += self.candidates.gap(self.index);
         }
     }
 }
@@ -489,9 +490,17 @@ fn load_or_generate_sieve_candidates() -> SieveTable {
 }
 
 pub(super) fn generate_sieve_candidates(sieve_bits: usize) -> SieveTable {
+    assert!(sieve_bits <= SIEVE_BITS);
     let sieve_size = 1usize << sieve_bits;
-    let mut residues = Vec::with_capacity(sieve_size / 16);
-    let mut packed = Vec::with_capacity(sieve_size / 16);
+    let capacity = (sieve_size / 4).min(MAX_SIEVE_CANDIDATES);
+    let mut data = Vec::with_capacity(capacity + capacity.div_ceil(SIEVE_ANCHOR_INTERVAL));
+    let odd_offset = if sieve_bits == SIEVE_BITS {
+        21
+    } else {
+        sieve_bits.saturating_sub(15) as u32
+    };
+    let mut count = 0;
+    let mut previous = 0u64;
     for residue in (3..sieve_size).step_by(4) {
         let mut value = residue as u128;
         let mut odd_steps = 0u32;
@@ -511,13 +520,50 @@ pub(super) fn generate_sieve_candidates(sieve_bits: usize) -> SieveTable {
             }
         }
         if is_candidate {
-            debug_assert!(odd_steps <= 32 && value < (1u128 << 51));
-            residues.push(residue as u32);
-            packed.push(((value as u64) << 6) | odd_steps as u64);
+            assert!(count < capacity, "sieve exceeds memory budget");
+            let residue = residue as u64;
+            let gap = if count % SIEVE_ANCHOR_INTERVAL == 0 {
+                data.push(residue);
+                0
+            } else {
+                let gap = residue - previous;
+                assert!(
+                    gap % 4 == 0 && gap / 4 <= 511,
+                    "sieve candidate gap exceeds encoding"
+                );
+                gap / 4
+            };
+            previous = residue;
+            assert!(
+                odd_steps >= odd_offset && odd_steps - odd_offset <= 15,
+                "sieve odd count exceeds encoding"
+            );
+            assert!(value < (1u128 << 51), "sieve trajectory exceeds encoding");
+            let packed = gap | (((odd_steps - odd_offset) as u64) << 9) | ((value as u64) << 13);
+            data.push(packed);
+            count += 1;
         }
     }
-    assert!(!residues.is_empty());
-    SieveTable::from_parts(residues, packed)
+    assert!(count > 0);
+    SieveTable {
+        data,
+        count,
+        odd_offset,
+    }
+}
+
+fn trajectory(residue: u64, bits: usize) -> (u32, u64) {
+    let mut value = residue as u128;
+    let mut odds = 0;
+    for _ in 0..bits {
+        if value & 1 == 0 {
+            value /= 2;
+        } else {
+            value = (3 * value).div_ceil(2);
+            odds += 1;
+        }
+    }
+    (odds, value as u64)
 }
 
 pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTable> {
@@ -553,8 +599,8 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
     let count = u64::from_le_bytes(header[16..24].try_into().unwrap());
     let anchor_count = count.div_ceil(SIEVE_ANCHOR_INTERVAL as u64);
     let Some(expected_len) = count
-        .checked_mul(10)
-        .and_then(|size| size.checked_add(anchor_count.checked_mul(4)?))
+        .checked_add(anchor_count)
+        .and_then(|size| size.checked_mul(8))
         .and_then(|size| size.checked_add(SIEVE_CACHE_HEADER_SIZE))
         .and_then(|size| size.checked_add(SIEVE_CACHE_CHECKSUM_SIZE))
     else {
@@ -568,6 +614,7 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
         || version != SIEVE_CACHE_VERSION
         || cached_bits != sieve_bits as u32
         || expected_len != file_len
+        || count > MAX_SIEVE_CANDIDATES as u64
         || count > usize::MAX as u64
     {
         eprintln!(
@@ -576,46 +623,23 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
         );
         return None;
     }
-    let mut anchors = Vec::with_capacity(anchor_count as usize);
-    let mut packed = Vec::with_capacity(count as usize);
-    let mut chunk = [0u8; 16 * 1024];
+    let word_count = usize::try_from(count.checked_add(anchor_count)?).ok()?;
+    let mut data = Vec::with_capacity(word_count);
     let mut checksum = Sha256::new();
     checksum.update(header);
-    let mut anchors_remaining = anchor_count;
-    while anchors_remaining > 0 {
-        let values = anchors_remaining.min((chunk.len() / 4) as u64) as usize;
-        if let Err(error) = reader.read_exact(&mut chunk[..values * 4]) {
-            eprintln!(
-                "Warning: cannot read sieve cache {}: {error}",
-                path.display()
-            );
+    let mut buffer = [0u8; 16384];
+    while data.len() < word_count {
+        let n = (word_count - data.len()).min(buffer.len() / 8);
+        let bytes = &mut buffer[..n * 8];
+        if reader.read_exact(bytes).is_err() {
             return None;
         }
-        checksum.update(&chunk[..values * 4]);
-        anchors.extend(
-            chunk[..values * 4]
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())),
+        checksum.update(&*bytes);
+        data.extend(
+            bytes
+                .chunks_exact(8)
+                .map(|word| u64::from_le_bytes(word.try_into().unwrap())),
         );
-        anchors_remaining -= values as u64;
-    }
-    let mut deltas = Vec::with_capacity(count as usize);
-    let mut remaining = count;
-    while remaining > 0 {
-        let values = remaining.min((chunk.len() / 10) as u64) as usize;
-        if let Err(error) = reader.read_exact(&mut chunk[..values * 10]) {
-            eprintln!(
-                "Warning: cannot read sieve cache {}: {error}",
-                path.display()
-            );
-            return None;
-        }
-        checksum.update(&chunk[..values * 10]);
-        for bytes in chunk[..values * 10].chunks_exact(10) {
-            deltas.push(u16::from_le_bytes(bytes[..2].try_into().unwrap()));
-            packed.push(u64::from_le_bytes(bytes[2..].try_into().unwrap()));
-        }
-        remaining -= values as u64;
     }
     let mut stored_checksum = [0u8; SIEVE_CACHE_CHECKSUM_SIZE as usize];
     if reader.read_exact(&mut stored_checksum).is_err()
@@ -629,52 +653,38 @@ pub(super) fn load_sieve_cache(path: &Path, sieve_bits: usize) -> Option<SieveTa
     }
     let sieve_size = 1u64 << sieve_bits;
     let candidates = SieveTable {
-        deltas: deltas.into_boxed_slice(),
-        anchors: anchors.into_boxed_slice(),
-        packed: packed.into_boxed_slice(),
+        data,
+        count: count as usize,
+        odd_offset: if sieve_bits == SIEVE_BITS {
+            21
+        } else {
+            sieve_bits.saturating_sub(15) as u32
+        },
     };
-    if candidates.len() == 0
-        || candidates.anchors.len() != anchor_count as usize
-        || candidates.anchors.windows(2).any(|pair| pair[0] >= pair[1])
-        || (0..candidates.len()).any(|index| {
-            let block_start = index / SIEVE_ANCHOR_INTERVAL * SIEVE_ANCHOR_INTERVAL;
-            (index == block_start && candidates.deltas[index] != 0)
-                || (index != block_start && candidates.deltas[index] == 0)
-                || (index == block_start
-                    && candidates.anchors[index / SIEVE_ANCHOR_INTERVAL] as u64 >= sieve_size)
+    if candidates.len() == 0 || {
+        let mut residue = 0u64;
+        (0..candidates.len()).any(|index| {
+            let prev = residue;
+            let gap = candidates.gap(index);
+            if index % SIEVE_ANCHOR_INTERVAL == 0 {
+                residue = candidates.anchor(index / SIEVE_ANCHOR_INTERVAL);
+            } else {
+                residue = residue.saturating_add(gap);
+            }
+            let encoded = candidates.entry(index);
+            let actual = trajectory(residue, sieve_bits);
+            let expected = (
+                candidates.odd_offset + ((encoded >> 9) & 15) as u32,
+                encoded >> 13,
+            );
+            (index % SIEVE_ANCHOR_INTERVAL == 0 && gap != 0)
+                || (index % SIEVE_ANCHOR_INTERVAL != 0 && gap == 0)
+                || (index != 0 && residue <= prev)
+                || residue >= sieve_size
+                || residue & 3 != 3
+                || expected != actual
         })
-        || {
-            let mut residue = 0u32;
-            (0..candidates.len()).any(|index| {
-                let block_start = index / SIEVE_ANCHOR_INTERVAL * SIEVE_ANCHOR_INTERVAL;
-                if index == block_start {
-                    residue = candidates.anchors[index / SIEVE_ANCHOR_INTERVAL];
-                } else {
-                    residue = residue.saturating_add(candidates.deltas[index] as u32);
-                }
-                let packed = candidates.packed[index];
-                let odd_steps = (packed & 0x3f) as u32;
-                let value = packed >> 6;
-                let mut trajectory = residue as u128;
-                let mut actual_odd_steps = 0;
-                for _ in 0..sieve_bits {
-                    if trajectory & 1 == 0 {
-                        trajectory /= 2;
-                    } else {
-                        trajectory = (3 * trajectory).div_ceil(2);
-                        actual_odd_steps += 1;
-                    }
-                }
-                residue as u64 >= sieve_size
-                    || residue & 3 != 3
-                    || odd_steps != actual_odd_steps
-                    || value as u128 != trajectory
-                    || value >= (1u64 << 51)
-                    || odd_steps > 32
-                    || value >= POW3[odd_steps as usize]
-            })
-        }
-    {
+    } {
         eprintln!(
             "Warning: invalid sieve cache {}, rebuilding",
             path.display()
@@ -699,22 +709,11 @@ pub(super) fn save_sieve_cache_atomic(
     file.write_all(&header)?;
     let mut checksum = Sha256::new();
     checksum.update(&header);
-    let mut chunk = Vec::with_capacity(16 * 1024);
-    for start in (0..candidates.anchors.len()).step_by(4 * 1024) {
+    let mut chunk = Vec::with_capacity(16384);
+    for words in candidates.data.chunks(2048) {
         chunk.clear();
-        let end = (start + 4 * 1024).min(candidates.anchors.len());
-        for &anchor in &candidates.anchors[start..end] {
-            chunk.extend_from_slice(&anchor.to_le_bytes());
-        }
-        checksum.update(&chunk);
-        file.write_all(&chunk)?;
-    }
-    for start in (0..candidates.len()).step_by(4 * 1024) {
-        chunk.clear();
-        let end = (start + 4 * 1024).min(candidates.len());
-        for index in start..end {
-            chunk.extend_from_slice(&candidates.deltas[index].to_le_bytes());
-            chunk.extend_from_slice(&candidates.packed[index].to_le_bytes());
+        for &word in words {
+            chunk.extend_from_slice(&word.to_le_bytes());
         }
         checksum.update(&chunk);
         file.write_all(&chunk)?;
@@ -841,11 +840,11 @@ fn collatz_converges_with_poll_interval(
     hare.copy_from(start);
     let mut classical_steps = 0u64;
     if let Some((odd_steps, value)) = precomputed {
-        hare.shr(32);
+        hare.shr(SIEVE_BITS as u32);
         let multiplier = POW3[odd_steps as usize];
         hare.mul_add_small(multiplier, value)?;
-        classical_steps = 32 + odd_steps as u64;
-        if hare.is_one() || *hare < *start {
+        classical_steps = SIEVE_BITS as u64 + odd_steps as u64;
+        if *hare < *start {
             return Ok(true);
         }
     }
@@ -859,7 +858,7 @@ fn collatz_converges_with_poll_interval(
         for _ in 0..poll_interval {
             let consumed_steps = step(hare).map_err(|_| ArithmeticError::Overflow)? as u64;
             classical_steps = classical_steps.saturating_add(consumed_steps.max(1));
-            if hare.is_one() || *hare < *start {
+            if *hare < *start {
                 return Ok(true);
             }
 
@@ -889,6 +888,123 @@ fn collatz_converges_with_poll_interval(
 #[cfg(test)]
 mod interrupt_tests {
     use super::*;
+
+    #[test]
+    fn cursor_handles_residue_boundary_and_wraparound() {
+        let data = vec![u32::MAX as u64 - 4, 0, 1];
+        let table = Box::leak(Box::new(SieveTable {
+            data,
+            count: 2,
+            odd_offset: 21,
+        }));
+        let mut cursor = SieveCursor {
+            candidates: table,
+            index: 0,
+            residue: table.residue(0),
+        };
+        assert_eq!(table.find_index(u32::MAX as usize - 3), 1);
+        assert_eq!(cursor.distance(u32::MAX as usize - 8), 4);
+        cursor.advance();
+        assert_eq!(cursor.residue, u32::MAX as u64);
+        cursor.advance();
+        assert_eq!(cursor.residue, u32::MAX as u64 - 4);
+        assert_eq!(cursor.distance(SIEVE_SIZE - 1), SIEVE_SIZE - 4);
+    }
+
+    #[test]
+    fn maximum_packed_value_cache_round_trips() {
+        let path = std::env::temp_dir().join(format!("sieve-wide-{}.bin", std::process::id()));
+        let temp = path.with_extension("tmp");
+        let data = vec![u32::MAX as u64, ((POW3[32] - 1) << 13) | (11 << 9)];
+        let table = SieveTable {
+            data,
+            count: 1,
+            odd_offset: 21,
+        };
+        assert_eq!(table.precomputed(0), (32, POW3[32] - 1));
+        save_sieve_cache_atomic(&path, &temp, SIEVE_BITS, &table).unwrap();
+        assert_eq!(load_sieve_cache(&path, SIEVE_BITS), Some(table));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compact_blocks_match_small_reference() {
+        let bits = 16;
+        let table = generate_sieve_candidates(bits);
+        let mut residues = Vec::new();
+        for residue in (3..1u64 << bits).step_by(4) {
+            let mut value = residue as u128;
+            let mut odds = 0;
+            let mut covered = false;
+            for step in 0..bits {
+                if value & 1 == 0 {
+                    value /= 2;
+                } else {
+                    value = (3 * value).div_ceil(2);
+                    odds += 1;
+                }
+                if value < residue as u128 && (POW3[odds] as u128) < (1u128 << (step + 1)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if !covered {
+                residues.push(residue);
+            }
+        }
+        assert_eq!(table.len(), residues.len());
+        assert!(table.len() > SIEVE_ANCHOR_INTERVAL);
+        for (index, &residue) in residues.iter().enumerate() {
+            assert_eq!(table.residue(index), residue);
+            assert_eq!(table.find_index(residue as usize), index);
+            assert_eq!(table.find_index(residue as usize - 1), index);
+        }
+        assert_eq!(table.find_index(1usize << bits), table.len());
+    }
+
+    #[test]
+    fn packed_cache_rejects_semantic_corruption() {
+        let path = std::env::temp_dir().join(format!("sieve-semantic-{}.bin", std::process::id()));
+        let temp = path.with_extension("tmp");
+        let mut table = generate_sieve_candidates(8);
+        table.data[1] ^= 1 << 13;
+        save_sieve_cache_atomic(&path, &temp, 8, &table).unwrap();
+        assert!(load_sieve_cache(&path, 8).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_batch_throughput() {
+        let mut current = BigUint::from_u128(1u128 << 40);
+        let mut sieve = SieveCursor::new(current.limbs[0] as usize & (SIEVE_SIZE - 1));
+        let mut calendar = [0; CALENDAR_DIGITS];
+        let mut iter = 0;
+        let mut checkpoint = BigUint::from_u128(1);
+        let mut hare = checkpoint;
+        let start = std::time::Instant::now();
+        for _ in 0..5_000_000 {
+            process_batch(
+                &mut calendar,
+                &mut iter,
+                &mut current,
+                &mut sieve,
+                |number, precalc| {
+                    collatz_converges(
+                        number,
+                        precalc,
+                        &mut checkpoint,
+                        &mut hare,
+                        CYCLE_DETECTION_AFTER,
+                    )
+                },
+            )
+            .unwrap()
+            .unwrap();
+        }
+        eprintln!("range={iter} elapsed={:?}", start.elapsed());
+        std::hint::black_box(current);
+    }
 
     #[test]
     #[ignore]
