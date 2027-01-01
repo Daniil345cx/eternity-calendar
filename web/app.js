@@ -5,6 +5,7 @@ import {
   formatUptime,
   MAX_EXTRAPOLATION_MS,
   RADIX,
+  startStateTransport,
   uptimeAt,
 } from "./interpolation.js";
 
@@ -96,6 +97,7 @@ let connected = false;
 let frozenUptime = null;
 let uptimeSeconds = null;
 let uptimeReceivedAt = 0;
+let referenceUnix = null;
 const synchronizer = createSynchronizer();
 const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
 let counterMode = document.cookie.split(";").map((item) => item.trim()).find((item) => item.startsWith("eternity-counter="))?.split("=")[1] || null;
@@ -636,7 +638,7 @@ function render() {
 function validState(data) {
   const decimal = (x) => typeof x === "string" && /^\d+$/.test(x);
   return data && typeof data.instance_id === "string" &&
-    data.instance_id.length > 0 && Number.isSafeInteger(data.sequence) &&
+    data.instance_id.length > 0 && (typeof data.sequence === "bigint" || Number.isSafeInteger(data.sequence)) &&
     data.sequence >= 0 &&
     decimal(data.current_number) && Array.isArray(data.calendar) &&
     data.calendar.length === 7 &&
@@ -649,21 +651,35 @@ function validState(data) {
     Number.isSafeInteger(data.unix_seconds);
 }
 
-async function updateState() {
-  try {
-    const response = await fetch("/api/state", {
-      cache: "no-store",
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!response.ok) throw new Error("state request failed");
-    const data = await response.json();
-    if (!validState(data)) throw new Error("invalid state");
-    if (!synchronizer.accept(data, performance.now())) {
+function acceptState(data) {
+    if (!validState(data)) return false;
+    const now = performance.now();
+    const duplicate = synchronizer.isDuplicate(data);
+    if (!synchronizer.accept(data, now)) {
+      if (duplicate) {
+        if (referenceUnix === null || data.unix_seconds > referenceUnix) {
+          referenceUnix = data.unix_seconds;
+          $("utc").textContent = formatDate(new Date(data.utc), true);
+          const unix = data.unix_seconds;
+          const hex = unix < 0 ? `-0x${(-unix).toString(16).toUpperCase()}` : `0x${unix.toString(16).toUpperCase()}`;
+          $("unix").textContent = `${format(unix)} (${hex})`;
+        }
+        const reported = typeof data.total_uptime_seconds === "string" && /^\d+$/.test(data.total_uptime_seconds)
+          ? BigInt(data.total_uptime_seconds) : null;
+        const previous = uptimeSeconds === null ? null : connected
+          ? uptimeAt(uptimeSeconds, now - uptimeReceivedAt) : frozenUptime;
+        const uptime = reported === null ? previous : previous === null || reported > previous ? reported : previous;
+        uptimeSeconds = uptime === null ? null : String(uptime);
+        uptimeReceivedAt = now;
+        frozenUptime = null;
+        connected = true;
+      }
       render();
-      return;
+      return true;
     }
     $("utc").textContent = formatDate(new Date(data.utc), true);
     const unix = data.unix_seconds;
+    referenceUnix = unix;
     const hex = unix < 0
       ? `-0x${(-unix).toString(16).toUpperCase()}`
       : `0x${unix.toString(16).toUpperCase()}`;
@@ -683,7 +699,11 @@ async function updateState() {
     receivedAt = performance.now();
     connected = true;
     $("authoritative-number").textContent = format(data.current_number);
-  } catch {
+  render();
+  return true;
+}
+
+function stateFailure() {
     if (connected && uptimeSeconds !== null) {
       frozenUptime = uptimeAt(
         uptimeSeconds,
@@ -698,7 +718,6 @@ async function updateState() {
       $("prediction-warning").textContent = translations[language].retry;
       $("prediction-warning").hidden = false;
     }
-  }
   render();
 }
 
@@ -824,7 +843,7 @@ async function poll(callback, delay) {
     await new Promise((resolve) => setTimeout(resolve, nextRun - now));
   }
 }
-poll(updateState, 1000);
+startStateTransport({ onState: acceptState, onFailure: stateFailure });
 poll(updateEvents, 30000);
 updateComments();
 setInterval(discoverComments, 30000);

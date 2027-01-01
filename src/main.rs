@@ -3,9 +3,13 @@
 use axum::{
     Router,
     body::Body,
-    extract::{ConnectInfo, State},
+    extract::{
+        ConnectInfo, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
     http::{HeaderMap, Method, Request, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
+    routing::get,
 };
 use fs2::FileExt;
 use pbkdf2::pbkdf2_hmac;
@@ -16,7 +20,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -171,6 +175,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn websocket_handshake_and_binary_frames_over_tcp() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut initial = Snapshot::new(&[0; CALENDAR_DIGITS], 42, &BigUint::from_u128(123));
+            initial.instance_id = "tcp-test".into();
+            initial.sequence = 7;
+            initial.speed = 12.5;
+            let snapshot = Arc::new(RwLock::new(initial));
+            let state = ServerState {
+                snapshot: snapshot.clone(),
+                db: Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+                comments_db: Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+                uptime: Arc::new(Uptime { previous_nanos: 0, started: Instant::now() }),
+                permits: Arc::new(tokio::sync::Semaphore::new(4)),
+                ws_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            };
+            let app = Router::new().route("/ws/state", get(websocket_state)).fallback(axum_request).with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, remote) = listener.accept().await.unwrap();
+                serve_http_connection(stream, remote, app).await;
+            });
+            tokio::task::spawn_blocking(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.write_all(b"GET /ws/state HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    headers.push(byte[0]);
+                    assert!(headers.len() < 8192);
+                }
+                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with("http/1.1 101 "), "{headers}");
+                assert!(headers.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="), "{headers}");
+                let read_frame = |stream: &mut TcpStream| {
+                    let mut header = [0; 2];
+                    stream.read_exact(&mut header).unwrap();
+                    assert_eq!(header[0], 0x82, "expected a final binary frame");
+                    assert_eq!(header[1] & 0x80, 0, "server frame must not be masked");
+                    let length = match header[1] & 0x7f {
+                        126 => { let mut bytes = [0; 2]; stream.read_exact(&mut bytes).unwrap(); u16::from_be_bytes(bytes) as usize }
+                        127 => panic!("unexpected large state frame"),
+                        value => value as usize,
+                    };
+                    let mut payload = vec![0; length];
+                    stream.read_exact(&mut payload).unwrap();
+                    payload
+                };
+                let frame = read_frame(&mut stream);
+                assert_eq!(&frame[..2], &[1, 1]);
+                assert_eq!(u64::from_le_bytes(frame[2..10].try_into().unwrap()), 7);
+                assert_eq!(f64::from_le_bytes(frame[10..18].try_into().unwrap()), 12.5);
+                assert_eq!(&frame[26..36], b"\x08\x00tcp-test");
+                {
+                    let mut state = snapshot.write().unwrap();
+                    state.sequence = 8;
+                    state.running = false;
+                }
+                let frame = read_frame(&mut stream);
+                assert_eq!(&frame[..2], &[1, 0]);
+                assert_eq!(u64::from_le_bytes(frame[2..10].try_into().unwrap()), 8);
+                // A client close frame is masked, including an empty payload.
+                stream.write_all(&[0x88, 0x80, 1, 2, 3, 4]).unwrap();
+            }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn websocket_v1_encodes_full_precision_state() {
+        let mut snapshot = Snapshot::new(
+            &[u128::MAX - 1; CALENDAR_DIGITS],
+            42,
+            &BigUint::from_u128(u128::MAX),
+        );
+        snapshot.instance_id = "instance".into();
+        snapshot.sequence = 123;
+        snapshot.speed = 12.5;
+        snapshot.running = false;
+        let uptime = Uptime {
+            previous_nanos: 9_007_199_254_740_993_000_000_000,
+            started: Instant::now(),
+        };
+        let frame = encode_ws_state(&snapshot, &uptime).unwrap();
+        assert_eq!(&frame[..2], &[1, 0]);
+        assert_eq!(u64::from_le_bytes(frame[2..10].try_into().unwrap()), 123);
+        assert_eq!(f64::from_le_bytes(frame[10..18].try_into().unwrap()), 12.5);
+        let mut pos = 26;
+        let mut strings = Vec::new();
+        while pos < frame.len() {
+            let len = u16::from_le_bytes(frame[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            strings.push(std::str::from_utf8(&frame[pos..pos + len]).unwrap());
+            pos += len;
+        }
+        assert_eq!(strings.len(), 11);
+        assert_eq!(strings[0], "instance");
+        assert_eq!(strings[1], u128::MAX.to_string());
+        assert_eq!(strings[2], (u128::MAX - 1).to_string());
+        assert_eq!(strings[9], "42");
+        assert_eq!(strings[10], "9007199254740993");
+    }
+
+    #[test]
     fn axum_transport_preserves_security_and_bounds_bodies() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -188,6 +303,7 @@ mod tests {
                 comments_db: Arc::new(std::sync::Mutex::new(comments)),
                 uptime: Arc::new(Uptime { previous_nanos: 0, started: Instant::now() }),
                 permits: Arc::new(tokio::sync::Semaphore::new(4)),
+                ws_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             };
             let remote = ConnectInfo("127.0.0.1:1234".parse().unwrap());
             let request = Request::builder().uri("/api/account").header(header::COOKIE, "eternity_session=test-token").body(Body::empty()).unwrap();
@@ -1929,6 +2045,65 @@ struct ServerState {
     comments_db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     uptime: Arc<Uptime>,
     permits: Arc<tokio::sync::Semaphore>,
+    ws_permits: Arc<tokio::sync::Semaphore>,
+}
+
+fn encode_ws_state(snapshot: &Snapshot, uptime: &Uptime) -> io::Result<Vec<u8>> {
+    let mut frame = Vec::new();
+    frame.push(1);
+    frame.push(u8::from(snapshot.running));
+    frame.extend_from_slice(&snapshot.sequence.to_le_bytes());
+    frame.extend_from_slice(&snapshot.speed.to_le_bytes());
+    frame.extend_from_slice(&chrono::Utc::now().timestamp().to_le_bytes());
+    let uptime_seconds = (uptime.nanos()? / 1_000_000_000).to_string();
+    for value in std::iter::once(&snapshot.instance_id)
+        .chain(std::iter::once(&snapshot.current_number))
+        .chain(snapshot.calendar.iter())
+        .chain(std::iter::once(&snapshot.progress))
+        .chain(std::iter::once(&uptime_seconds))
+    {
+        let length = u16::try_from(value.len()).map_err(io::Error::other)?;
+        frame.extend_from_slice(&length.to_le_bytes());
+        frame.extend_from_slice(value.as_bytes());
+    }
+    Ok(frame)
+}
+
+async fn websocket_state(State(state): State<ServerState>, ws: WebSocketUpgrade) -> Response {
+    let permit = match state.ws_permits.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    ws.max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            serve_websocket(socket, state).await;
+        })
+}
+
+async fn serve_websocket(mut socket: WebSocket, state: ServerState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let frame = {
+                    let snapshot = state.snapshot.read().unwrap_or_else(|error| error.into_inner());
+                    encode_ws_state(&snapshot, &state.uptime)
+                };
+                let Ok(frame) = frame else { break };
+                if !matches!(tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Binary(frame.into()))).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            message = socket.recv() => match message {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Text(_) | Message::Binary(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
 }
 
 struct ServerRequest {
@@ -2028,6 +2203,22 @@ async fn axum_request(
     }
 }
 
+async fn serve_http_connection(
+    stream: tokio::net::TcpStream,
+    remote: std::net::SocketAddr,
+    app: Router,
+) {
+    let service = app.layer(axum::Extension(ConnectInfo(remote)));
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let service = hyper_util::service::TowerToHyperService::new(service);
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .keep_alive(false);
+    let _ = builder.serve_connection(io, service).with_upgrades().await;
+}
+
 fn serve(address: &str, state: ServerState) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2035,21 +2226,17 @@ fn serve(address: &str, state: ServerState) {
         .expect("Cannot create HTTP runtime");
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(address).await.unwrap_or_else(|e| panic!("Cannot listen on {address}: {e}"));
-        let app = Router::new().fallback(axum_request).with_state(state);
+        let app = Router::new().route("/ws/state", get(websocket_state)).fallback(axum_request).with_state(state);
         let connections = Arc::new(tokio::sync::Semaphore::new(128));
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     let (stream, remote) = match accepted { Ok(pair) => pair, Err(error) => { eprintln!("[ERROR] HTTP accept: {error}"); continue; } };
                     let permit = match connections.clone().try_acquire_owned() { Ok(permit) => permit, Err(_) => continue };
-                    let service = app.clone().layer(axum::Extension(ConnectInfo(remote)));
+                    let app = app.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let io = hyper_util::rt::TokioIo::new(stream);
-                        let service = hyper_util::service::TowerToHyperService::new(service);
-                        let mut builder = hyper::server::conn::http1::Builder::new();
-                        builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).keep_alive(false);
-                        let _ = builder.serve_connection(io, service).await;
+                        serve_http_connection(stream, remote, app).await;
                     });
                 }
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {
@@ -2761,11 +2948,21 @@ fn checker_process(address: &str, erdos_strauss: bool) {
     };
     eprintln!("[INFO] Measuring {engine_name} throughput...");
 
-    let frame_duration = Duration::from_secs(1);
+    let frame_duration = Duration::from_millis(100);
     let save_interval = Duration::from_secs(5);
+    let save_requested = Arc::new(AtomicBool::new(false));
+    let timer_flag = Arc::clone(&save_requested);
+    let (timer_stop, timer_receiver) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            timer_receiver.recv_timeout(save_interval)
+        {
+            timer_flag.store(true, AtomicOrdering::Relaxed);
+        }
+    });
 
     let mut last_frame = Instant::now();
-    let mut last_save = Instant::now();
+    let mut last_publish = last_frame;
     let mut processed_since_frame = 0u128;
     let mut frame_start_number = BigUint::from_limbs(current.as_slice());
     let mut speed_counts = [0u128; 10];
@@ -2787,13 +2984,14 @@ fn checker_process(address: &str, erdos_strauss: bool) {
             let saved_iter = start_iter;
             let result =
                 engine.process_batch(&mut cal, &mut start_iter, &mut current, &mut |candidate| {
-                    if last_save.elapsed() >= save_interval {
+                    if save_requested.load(AtomicOrdering::Relaxed)
+                        && save_requested.swap(false, AtomicOrdering::Relaxed)
+                    {
                         if let Err(e) = save_state_at(
                             state_file, temp_file, &saved_cal, saved_iter, candidate, &uptime,
                         ) {
                             eprintln!("[ERROR] Saving state: {e}");
                         }
-                        last_save = Instant::now();
                     }
                     SHUTDOWN.load(AtomicOrdering::Relaxed)
                 });
@@ -2854,34 +3052,37 @@ fn checker_process(address: &str, erdos_strauss: bool) {
                 speed
             );
             let _ = io::stdout().flush();
-            snapshot
-                .write()
-                .unwrap_or_else(|error| error.into_inner())
-                .update(&cal, start_iter, &current, speed, true);
-            if let Err(error) = send_checker_update(
-                &mut updates,
-                &snapshot.read().unwrap_or_else(|error| error.into_inner()),
-                uptime.nanos().unwrap(),
-            ) {
-                eprintln!("[ERROR] Publishing checker state: {error}");
-                if let Err(e) =
-                    save_state_at(state_file, temp_file, &cal, start_iter, &current, &uptime)
-                {
-                    eprintln!("[ERROR] Saving state: {e}");
+            if now.duration_since(last_publish) >= Duration::from_secs(1) {
+                snapshot
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .update(&cal, start_iter, &current, speed, true);
+                if let Err(error) = send_checker_update(
+                    &mut updates,
+                    &snapshot.read().unwrap_or_else(|error| error.into_inner()),
+                    uptime.nanos().unwrap(),
+                ) {
+                    eprintln!("[ERROR] Publishing checker state: {error}");
+                    if let Err(e) =
+                        save_state_at(state_file, temp_file, &cal, start_iter, &current, &uptime)
+                    {
+                        eprintln!("[ERROR] Saving state: {e}");
+                    }
+                    break;
                 }
-                break;
+                last_publish = now;
             }
             last_frame = now;
         }
 
-        // Save state every five seconds.
-        if now.duration_since(last_save) >= save_interval {
+        if save_requested.load(AtomicOrdering::Relaxed)
+            && save_requested.swap(false, AtomicOrdering::Relaxed)
+        {
             if let Err(e) =
                 save_state_at(state_file, temp_file, &cal, start_iter, &current, &uptime)
             {
                 eprintln!("[ERROR] Saving state: {e}");
             }
-            last_save = now;
         }
 
         let Some(result) = batch_result else {
@@ -2981,6 +3182,7 @@ fn checker_process(address: &str, erdos_strauss: bool) {
             }
         }
     }
+    drop(timer_stop);
 }
 
 #[cfg(target_os = "linux")]
@@ -3061,6 +3263,14 @@ fn http_process(erdos_strauss: bool) {
                     } else {
                         eprintln!("[ERROR] Checker IPC closed: {error}");
                     }
+                    let mut state = receiver_snapshot
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if state.running {
+                        state.running = false;
+                        state.speed = 0.0;
+                        state.sequence = state.sequence.wrapping_add(1);
+                    }
                     break;
                 }
             }
@@ -3134,6 +3344,7 @@ fn http_process(erdos_strauss: bool) {
             comments_db,
             uptime,
             permits: Arc::new(tokio::sync::Semaphore::new(workers)),
+            ws_permits: Arc::new(tokio::sync::Semaphore::new(64)),
         },
     );
 }

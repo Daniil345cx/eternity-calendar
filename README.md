@@ -16,6 +16,7 @@ sh build.sh
 Open `http://127.0.0.1:8080/`. Run from the project root so the server can find its files and state. The build writes production assets to `web/dist`; it does not change source files. Deno is needed only for browser tests.
 
 The server has no built-in TLS or authentication proxy. Use HTTPS through a trusted reverse proxy before exposing it publicly.
+For live updates, configure the proxy to support WebSocket upgrades for `/ws/state`; otherwise the client falls back to HTTP polling.
 Set `TRUSTED_PROXY` to a comma-separated list of directly connected proxy IP addresses to accept forwarded client addresses. Configure the proxy to overwrite or append `X-Forwarded-For`; the server uses its rightmost address. Without this setting, the direct peer address is used.
 
 CPU affinity is best-effort: if reading or setting affinity fails, the checker continues without a successful pin. A successful pin does not reserve the CPU exclusively; other processes may still run on it.
@@ -33,6 +34,7 @@ CPU affinity is best-effort: if reading or setting affinity fails, the checker c
 ## API
 
 - `GET /api/state`: current number, calendar, measured speed, and running status.
+- `GET /ws/state`: WebSocket with binary state snapshots approximately once per second.
 - `GET /api/events`: events ordered for display.
 - `GET /api/config`: configured source and repository links.
 - `GET /api/comments`: up to 30 comments and `next_cursor`; pass the cursor as `?cursor=...` for the next historical page. Use `?after=<latest_cursor>` to retrieve up to 30 newer comments and advance `latest_cursor`.
