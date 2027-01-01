@@ -400,7 +400,7 @@ function renderAccount() {
       $("new-password-row").hidden = false; $("new-password").value = "";
       $("account-status").textContent = ""; $("account-dialog").showModal();
     });
-    const remove = document.createElement("button"); remove.type = "button"; remove.textContent = `${t.deleteAccount} «${account}»`;
+    const remove = document.createElement("button"); remove.type = "button"; remove.textContent = t.deleteAccount;
     remove.addEventListener("click", async () => {
       if (!confirm(t.deleteConfirm(account))) return;
       accountMode = "delete";
@@ -517,7 +517,6 @@ function applyLanguage() {
   document.documentElement.lang = language;
   document.title = t.title;
   const setText = (id, value) => { $(id).textContent = value; };
-  $("language-select").options[0].textContent = language === "ru" ? "Русский" : "Russian";
   $("safety-title").textContent = safetyText.safetyTitle;
   $("safety-warning").textContent = safetyText.safetyWarning;
   $("safety-slow").textContent = safetyText.safetySlow;
