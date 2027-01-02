@@ -156,6 +156,7 @@ fn build(
         return Err(invalid("period has no candidates"));
     }
     let mut deltas = Vec::new();
+    let mut large = Vec::new();
     let mut segment = Vec::new();
     let mut keep = Vec::new();
     let mut start = 0u64;
@@ -181,14 +182,20 @@ fn build(
                 if i + 1 < segment.len() && expected >= (start + len) as u128 {
                     return Err(invalid("segment delta crosses boundary early"));
                 }
+                if delta >= u16::MAX as u32 {
+                    large.push((deltas.len(), delta));
+                    deltas.push(u16::MAX);
+                } else {
+                    deltas.push(delta as u16);
+                }
             }
-            deltas.extend_from_slice(&segment);
         }
         start += len;
     }
-    assemble(period, initial, deltas)
+    assemble_compact(period, initial, deltas, large)
 }
 
+#[cfg(test)]
 fn assemble(period: u64, initial: u64, deltas: Vec<u32>) -> io::Result<DeltaTable> {
     let mut compact = Vec::with_capacity(deltas.len());
     let mut large = Vec::new();
@@ -557,6 +564,38 @@ mod tests {
         assert_eq!(values(&cached), values(&table));
         assert!(assemble(1, 0, vec![0]).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_compacts_boundary_deltas_across_segments() {
+        const PERIOD: u64 = 196_607;
+        const CANDIDATES: [u64; 4] = [0, 65_534, 131_069, 196_605];
+        fn first(start: u64) -> u64 {
+            let base = start / PERIOD * PERIOD;
+            CANDIDATES
+                .iter()
+                .map(|&candidate| base + candidate)
+                .find(|&candidate| candidate >= start)
+                .unwrap_or(base + PERIOD)
+        }
+        fn generate(start: u64, len: u64, out: &mut Vec<u32>, _: &mut Vec<bool>) {
+            out.clear();
+            let mut candidate = first(start);
+            while candidate < start + len {
+                let next = first(candidate + 1);
+                out.push((next - candidate) as u32);
+                candidate = next;
+            }
+        }
+
+        let table = build(PERIOD, 40_000, generate, first).unwrap();
+        assert_eq!(table.deltas, [65_534, u16::MAX, u16::MAX, 2]);
+        assert_eq!(table.large, [(1, 65_535), (2, 65_536)]);
+        assert_eq!(values(&table), [65_534, 65_535, 65_536, 2]);
+        for (index, &candidate) in CANDIDATES.iter().enumerate() {
+            assert_eq!(table.locate(candidate), (index, candidate));
+        }
+        assert_eq!(table.locate(PERIOD - 1), (0, 0));
     }
 
     #[test]

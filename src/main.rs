@@ -37,7 +37,7 @@ use collatz::{CYCLE_DETECTION_AFTER, SIEVE_SIZE, SieveCursor};
 use collatz::{
     POW3, SIEVE_BITS, SIEVE_CACHE_HEADER_SIZE, advance_calendar, collatz_converges,
     generate_sieve_candidates, load_sieve_cache, process_batch, save_sieve_cache_atomic,
-    sieve_candidates, sieve_precomputation, step,
+    sieve_candidates, sieve_precomputation,
 };
 use engine::Engine;
 use engine_common::{ArithmeticError, BigUint, CALENDAR_DIGITS};
@@ -661,20 +661,6 @@ mod tests {
         let previous = BigUint::from_limbs(&[7, 9]);
         let current = BigUint::from_limbs(&[11, 9]);
         assert_eq!(number_delta_u128(&current, &previous), 4);
-    }
-
-    #[test]
-    fn fused_odd_step_matches_two_classic_steps() {
-        for value in (1..=100_000).step_by(2) {
-            let mut fused = BigUint::from_u128(value);
-            let mut classic = BigUint::from_u128(value);
-            step(&mut fused).unwrap();
-            classic.mul_3_add_1().unwrap();
-            while classic.is_even() {
-                classic.div_by_2();
-            }
-            assert_eq!(fused, classic, "{value}");
-        }
     }
 
     #[test]

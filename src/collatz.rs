@@ -739,18 +739,42 @@ pub(super) fn advance_calendar(cal: &mut [u128; CALENDAR_DIGITS]) {
     }
 }
 
-#[inline(always)]
-pub(super) fn step(n: &mut BigUint) -> Result<u32, ArithmeticError> {
-    if n.is_even() {
-        let zeros = n.trailing_zeros();
-        n.shr(zeros);
-        Ok(zeros)
-    } else {
-        n.mul_3_add_1()?;
-        let zeros = n.trailing_zeros();
-        n.shr(zeros);
-        Ok(zeros + 1)
+impl<const LIMBS: usize> BigUintN<LIMBS> {
+    /// Быстрый сдвиг на 1..63 бита (самый частый случай: 99.999% итераций)
+    #[inline(always)]
+    pub(super) fn shr_small(&mut self, shift: u32) {
+        debug_assert!(shift > 0 && shift < 64);
+        let mut carry = 0u64;
+        for limb in self.limbs[..self.len].iter_mut().rev() {
+            let next_carry = *limb << (64 - shift);
+            *limb = (*limb >> shift) | carry;
+            carry = next_carry;
+        }
+        if self.len > 1 && self.limbs[self.len - 1] == 0 {
+            self.len -= 1;
+        }
     }
+
+    /// Холодная ветка для редкого случая, когда нулей >= 64
+    #[cold]
+    #[inline(never)]
+    fn shr_large(&mut self, bits: u32) {
+        self.shr(bits);
+    }
+}
+
+/// Горячий шаг для гарантированно нечетного числа — ноль лишних проверок четности
+#[inline(always)]
+pub(super) fn step_odd(n: &mut BigUint) -> Result<u32, ArithmeticError> {
+    n.mul_3_add_1()?;
+    // После 3n+1 число гарантированно четное, значит trailing_zeros >= 1
+    let zeros = n.trailing_zeros();
+    if zeros < 64 {
+        n.shr_small(zeros);
+    } else {
+        n.shr_large(zeros);
+    }
+    Ok(zeros + 1)
 }
 
 #[cfg(test)]
@@ -813,7 +837,17 @@ fn collatz_converges_with_poll_interval(
         if *hare < *start {
             return Ok(true);
         }
+        // Гарантируем, что в горячий цикл hare зайдёт строго нечётным
+        if hare.is_even() {
+            let zeros = hare.trailing_zeros();
+            hare.shr(zeros);
+            classical_steps = classical_steps.saturating_add(zeros as u64);
+            if *hare < *start {
+                return Ok(true);
+            }
+        }
     }
+
     let mut power = 1u64;
     let mut cycle_length = 0u64;
     let mut detecting = false;
@@ -822,8 +856,8 @@ fn collatz_converges_with_poll_interval(
             return Err(ArithmeticError::Interrupted);
         }
         for _ in 0..poll_interval {
-            let consumed_steps = step(hare).map_err(|_| ArithmeticError::Overflow)? as u64;
-            classical_steps = classical_steps.saturating_add(consumed_steps.max(1));
+            let consumed_steps = step_odd(hare).map_err(|_| ArithmeticError::Overflow)? as u64;
+            classical_steps = classical_steps.saturating_add(consumed_steps);
             if *hare < *start {
                 return Ok(true);
             }
@@ -850,6 +884,7 @@ fn collatz_converges_with_poll_interval(
         }
     }
 }
+
 
 #[cfg(test)]
 mod interrupt_tests {
