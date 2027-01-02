@@ -3,22 +3,30 @@
 use crate::engine_common::{ArithmeticError, BigUint, BigUintN, CALENDAR_DIGITS, MAX_NUMBER_LIMBS};
 use std::sync::OnceLock;
 
+#[path = "erdos_strauss_sieve.rs"]
+mod sieve_table;
+use sieve_table::DeltaTable as EsSieveTable;
+
 const MODULUS: u64 = 802_241_960_520;
-const SEG_LEN: u64 = 4_084_080;
+const SEG_LEN: u64 = 38_798_760;
 const BASE_RESIDUES: [usize; 6] = [1, 121, 169, 289, 361, 529];
 const SMALL_PRIMES: [u64; 10] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
 const SEGMENT_PRIMES: &[u64] = &[11, 13, 17, 19, 23, 29, 31];
+const STREAM_PRIME_PRODUCTS: [u64; 3] = [162_490_421, 98_733_594_781, 1_247_644_544_258_044_721];
 const PRIMES_UNDER_256: [u64; 54] = [
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
     101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
     197, 199, 211, 223, 227, 229, 233, 239, 241, 251,
 ];
-const STREAM_SMALL_PRIME_PRODUCT: u64 = 304_250_263_527_210; // 41#
 const FAST_DECOMPOSITION_M_LIMIT: u64 = 127;
 const DIVISOR_STACK_CAPACITY: usize = 512;
 const ES_LIMBS: usize = 16;
-const ES_BATCH_CANDIDATES: usize = 64;
 static MORDELL_PAIRS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+type SalleCertificate = (u64, u64, u64, u64, u32);
+static SALLE_CERTIFICATES: OnceLock<Vec<SalleCertificate>> = OnceLock::new();
+static PRIMES_UNDER_2001: OnceLock<Vec<(u64, u64, u64)>> = OnceLock::new();
+#[cfg(test)]
+static SIEVE_PRIMES: OnceLock<Vec<u64>> = OnceLock::new();
 
 type EsBigUint = BigUintN<ES_LIMBS>;
 
@@ -102,15 +110,13 @@ impl EsBigUint {
 }
 
 pub(super) struct ErdosStraussEngine {
-    deltas: Vec<u32>,
-    keep_buf: Vec<bool>,
+    table: &'static EsSieveTable,
     divisor_residues: Vec<(u64, u64)>,
     next_divisor_residues: Vec<(u64, u64)>,
     p_powers: Vec<u64>,
     factors: Vec<(u64, u32)>,
     divisors: Vec<u128>,
     index: usize,
-    segment_start: u64,
     next_residue: u64,
     number: EsBigUint,
     residue: u64,
@@ -121,27 +127,21 @@ impl ErdosStraussEngine {
         let number =
             EsBigUint::from_shared(current).expect("Erdos-Strauss state exceeds 1024 bits");
         let residue = number.rem_u64(MODULUS);
-        let segment_start = residue / SEG_LEN * SEG_LEN;
-        let mut deltas = Vec::with_capacity(2_500);
-        let mut keep_buf = vec![true; SEG_LEN.div_ceil(840) as usize];
-        generate_segment_into(
-            segment_start,
-            SEG_LEN.min(MODULUS - segment_start),
-            &mut deltas,
-            &mut keep_buf,
-        );
-        let first = first_segment_candidate(segment_start);
-        let (index, next_residue) = locate_candidate(residue, first, &deltas);
+        let table = sieve_table::table(
+            std::path::Path::new("."),
+            generate_segment_into,
+            first_segment_candidate,
+        )
+        .expect("failed to load or build Erdos-Strauss sieve");
+        let (index, next_residue) = table.locate(residue);
         Self {
-            deltas,
-            keep_buf,
+            table,
             divisor_residues: Vec::with_capacity(DIVISOR_STACK_CAPACITY),
             next_divisor_residues: Vec::with_capacity(DIVISOR_STACK_CAPACITY),
             p_powers: Vec::with_capacity(65),
             factors: Vec::with_capacity(64),
             divisors: Vec::new(),
             index,
-            segment_start,
             next_residue,
             number,
             residue,
@@ -154,32 +154,12 @@ impl ErdosStraussEngine {
         iter: &mut u128,
         current: &mut BigUint,
     ) -> Result<Option<(u128, bool)>, ArithmeticError> {
-        let saved = (
-            self.index,
-            self.segment_start,
-            self.next_residue,
-            self.number,
-            self.residue,
-        );
+        let saved = (self.index, self.next_residue, self.number, self.residue);
         let saved_cal = *cal;
         let saved_iter = *iter;
         let result = self.process_batch_inner(cal, iter, current);
         if result.is_err() {
-            if self.segment_start != saved.1 {
-                generate_segment_into(
-                    saved.1,
-                    SEG_LEN.min(MODULUS - saved.1),
-                    &mut self.deltas,
-                    &mut self.keep_buf,
-                );
-            }
-            (
-                self.index,
-                self.segment_start,
-                self.next_residue,
-                self.number,
-                self.residue,
-            ) = saved;
+            (self.index, self.next_residue, self.number, self.residue) = saved;
             *cal = saved_cal;
             *iter = saved_iter;
         }
@@ -192,26 +172,26 @@ impl ErdosStraussEngine {
         iter: &mut u128,
         current: &mut BigUint,
     ) -> Result<Option<(u128, bool)>, ArithmeticError> {
+        const ROOM: u64 = 65_536 * 200_000;
+        if self.number.len == 1
+            && self.number.limbs[0] <= u64::MAX - ROOM
+            && *iter <= u128::MAX - ROOM as u128
+            && let Some(result) = self.process_batch_u64(iter, current)
+        {
+            return result;
+        }
+        self.process_batch_general(cal, iter, current)
+    }
+
+    fn process_batch_general(
+        &mut self,
+        cal: &mut [u128; CALENDAR_DIGITS],
+        iter: &mut u128,
+        current: &mut BigUint,
+    ) -> Result<Option<(u128, bool)>, ArithmeticError> {
         let mut processed = 0u128;
         let mut tick = false;
-        'batch: for _ in 0..ES_BATCH_CANDIDATES {
-            while self.index >= self.deltas.len() {
-                if processed != 0 {
-                    break 'batch;
-                }
-                self.segment_start += SEG_LEN.min(MODULUS - self.segment_start);
-                if self.segment_start == MODULUS {
-                    self.segment_start = 0;
-                }
-                generate_segment_into(
-                    self.segment_start,
-                    SEG_LEN.min(MODULUS - self.segment_start),
-                    &mut self.deltas,
-                    &mut self.keep_buf,
-                );
-                self.index = 0;
-                self.next_residue = first_segment_candidate(self.segment_start);
-            }
+        for _ in 0..65_536 {
             let distance = if self.next_residue >= self.residue {
                 self.next_residue - self.residue
             } else {
@@ -240,31 +220,30 @@ impl ErdosStraussEngine {
                 *iter += distance as u128;
                 processed += distance as u128;
             }
-            if !has_stream_factor(&self.number) {
-                let prime = if self.number.len == 1 {
-                    is_prime_u64(self.number.limbs[0])
-                } else {
-                    is_probable_prime(&self.number)?
-                };
-                if prime {
-                    match decompose_big(
-                        &self.number,
-                        &mut self.divisor_residues,
-                        &mut self.next_divisor_residues,
-                        &mut self.p_powers,
-                        &mut self.factors,
-                        &mut self.divisors,
-                    ) {
-                        Ok(false) => {
-                            self.number.copy_to_shared(current);
-                            return Ok(None);
-                        }
-                        Ok(true) => {}
-                        Err(error) => return Err(error),
+            let prime = if self.number.len == 1 {
+                let n = self.number.limbs[0];
+                !has_batch_factor(&self.number) && is_prime_u64(n)
+            } else {
+                !has_batch_factor(&self.number) && is_probable_prime(&self.number)?
+            };
+            if prime {
+                match decompose_big(
+                    &self.number,
+                    &mut self.divisor_residues,
+                    &mut self.next_divisor_residues,
+                    &mut self.p_powers,
+                    &mut self.factors,
+                    &mut self.divisors,
+                ) {
+                    Ok(false) => {
+                        self.number.copy_to_shared(current);
+                        return Ok(None);
                     }
+                    Ok(true) => {}
+                    Err(error) => return Err(error),
                 }
             }
-            let delta = self.deltas[self.index] as u64;
+            let delta = self.table.delta(self.index) as u64;
             let room = u128::MAX - *iter;
             let advance = (delta as u128).min(room) as u64;
             self.number.add_small(advance as u128)?;
@@ -276,6 +255,9 @@ impl ErdosStraussEngine {
             processed += advance as u128;
             self.next_residue = (self.next_residue + delta) % MODULUS;
             self.index += 1;
+            if self.index == self.table.len() {
+                self.index = 0;
+            }
             if advance != delta || *iter == u128::MAX {
                 advance_calendar_if_needed(cal, iter);
                 tick = true;
@@ -284,6 +266,139 @@ impl ErdosStraussEngine {
         }
         self.number.copy_to_shared(current);
         Ok(Some((processed, tick)))
+    }
+
+    fn process_batch_u64(
+        &mut self,
+        iter: &mut u128,
+        current: &mut BigUint,
+    ) -> Option<Result<Option<(u128, bool)>, ArithmeticError>> {
+        let (mut n, mut res, mut next_res, mut idx) = (
+            self.number.limbs[0],
+            self.residue,
+            self.next_residue,
+            self.index,
+        );
+        let mut processed = 0u128;
+        for _ in 0..65_536 / 8 {
+            let mut candidates = [0u64; 8];
+            let mut probe_n = n.checked_add(if next_res >= res {
+                next_res - res
+            } else {
+                MODULUS - res + next_res
+            })?;
+            let mut probe_idx = idx;
+            for candidate in &mut candidates {
+                *candidate = probe_n;
+                probe_n = probe_n.checked_add(self.table.delta(probe_idx) as u64)?;
+                probe_idx += 1;
+                if probe_idx == self.table.len() {
+                    probe_idx = 0;
+                }
+            }
+            let mut products = [1u64; 3];
+            for &candidate in &candidates {
+                for (product, &modulus) in products.iter_mut().zip(STREAM_PRIME_PRODUCTS.iter()) {
+                    *product = (*product as u128 * candidate as u128 % modulus as u128) as u64;
+                }
+            }
+            let coprime = products
+                .iter()
+                .zip(STREAM_PRIME_PRODUCTS.iter())
+                .all(|(&product, &modulus)| gcd(product, modulus) == 1);
+            for _ in candidates {
+                let distance = if next_res >= res {
+                    next_res - res
+                } else {
+                    MODULUS - res + next_res
+                };
+                let delta = self.table.delta(idx) as u64;
+                let advance = distance + delta;
+                let after = n.checked_add(advance)?;
+                let total = processed.checked_add(advance as u128)?;
+                if (*iter)
+                    .checked_add(total)
+                    .is_none_or(|value| value == u128::MAX)
+                {
+                    return None;
+                }
+                n += distance;
+                res = next_res;
+                processed += distance as u128;
+                if (coprime || !has_batch_factor_u64(n)) && is_prime_u64(n) {
+                    match decompose_u64_deep(n, &mut self.divisors) {
+                        Ok(false) => {
+                            self.number = EsBigUint::from_u64(n);
+                            self.residue = res;
+                            self.next_residue = next_res;
+                            self.index = idx;
+                            *iter += processed;
+                            self.number.copy_to_shared(current);
+                            return Some(Ok(None));
+                        }
+                        Ok(true) => {}
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                n = after;
+                processed = total;
+                res += delta;
+                if res >= MODULUS {
+                    res -= MODULUS;
+                }
+                next_res = res;
+                idx += 1;
+                if idx == self.table.len() {
+                    idx = 0;
+                }
+            }
+        }
+        self.number = EsBigUint::from_u64(n);
+        self.residue = res;
+        self.next_residue = next_res;
+        self.index = idx;
+        *iter += processed;
+        self.number.copy_to_shared(current);
+        Some(Ok(Some((processed, false))))
+    }
+}
+
+#[cfg(test)]
+fn sieve_primes() -> Vec<u64> {
+    let mut composite = vec![false; 65_537];
+    let mut primes = Vec::new();
+    for n in 2..=65_536 {
+        if composite[n] {
+            continue;
+        }
+        if n >= 37 {
+            primes.push(n as u64);
+        }
+        if n <= 256 {
+            for multiple in (n * n..=65_536).step_by(n) {
+                composite[multiple] = true;
+            }
+        }
+    }
+    primes
+}
+
+#[cfg(test)]
+fn sieve_candidate_bits(number: &EsBigUint, bits: &mut [u64], last_offset: usize) {
+    for &prime in SIEVE_PRIMES.get_or_init(sieve_primes) {
+        let remainder = number.rem_u64(prime);
+        let mut index = ((prime - remainder) % prime) as usize;
+        let prime_offset = if number.len == 1 && number.limbs[0] <= prime {
+            Some((prime - number.limbs[0]) as usize)
+        } else {
+            None
+        };
+        while index <= last_offset {
+            if Some(index) != prime_offset {
+                bits[index / 64] &= !(1u64 << (index % 64));
+            }
+            index += prime as usize;
+        }
     }
 }
 
@@ -303,6 +418,7 @@ fn advance_calendar_if_needed(cal: &mut [u128; CALENDAR_DIGITS], iter: &mut u128
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn locate_candidate(residue: u64, first_candidate: u64, deltas: &[u32]) -> (usize, u64) {
     let mut candidate = first_candidate;
     if residue <= candidate {
@@ -318,28 +434,29 @@ fn locate_candidate(residue: u64, first_candidate: u64, deltas: &[u32]) -> (usiz
 }
 
 #[inline(always)]
-fn has_stream_factor(n: &EsBigUint) -> bool {
-    if n.len == 1 {
-        let value = n.limbs[0];
-        return gcd(value, STREAM_SMALL_PRIME_PRODUCT) > 1
-            || gcd(value % 61_488_978_258_849_141, 61_488_978_258_849_141) > 1
-            || gcd(value % 66_208_308_895_829, 66_208_308_895_829) > 1
-            || gcd(value % 56_609_819, 56_609_819) > 1;
-    }
-    [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
-        .iter()
-        .any(|&prime| n.rem_u64(prime) == 0)
-        || gcd(n.rem_u64(61_488_978_258_849_141), 61_488_978_258_849_141) > 1
-        || gcd(n.rem_u64(66_208_308_895_829), 66_208_308_895_829) > 1
-        || gcd(n.rem_u64(56_609_819), 56_609_819) > 1
-}
-
-#[inline(always)]
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         (a, b) = (b, a % b);
     }
     a
+}
+
+#[inline]
+fn has_batch_factor(n: &EsBigUint) -> bool {
+    if n.len == 1 && n.limbs[0] <= 127 {
+        return false;
+    }
+    STREAM_PRIME_PRODUCTS
+        .iter()
+        .any(|&product| gcd(n.rem_u64(product), product) > 1)
+}
+
+#[inline(always)]
+fn has_batch_factor_u64(n: u64) -> bool {
+    n > 127
+        && (gcd(n % 162_490_421, 162_490_421) > 1
+            || gcd(n % 98_733_594_781, 98_733_594_781) > 1
+            || gcd(n % 1_247_644_544_258_044_721, 1_247_644_544_258_044_721) > 1)
 }
 
 fn generate_segment_into(
@@ -382,7 +499,8 @@ fn generate_segment_into(
         previous_offset = next_offset;
     }
     if let Some(last) = deltas.last_mut() {
-        *last = (next_first - (segment_start + previous_offset)) as u32;
+        *last = u32::try_from(next_first - (segment_start + previous_offset))
+            .expect("candidate gap exceeds u32");
     }
 }
 
@@ -453,6 +571,11 @@ fn mordell_pairs() -> Vec<(u64, u64)> {
             }
         }
     }
+    pairs.extend(
+        salle_mordell_certificates()
+            .iter()
+            .map(|&(b, r, _, _, _)| (b, r)),
+    );
     pairs.sort_unstable();
     pairs.dedup();
     let all_pairs = pairs.clone();
@@ -462,6 +585,70 @@ fn mordell_pairs() -> Vec<(u64, u64)> {
             .any(|&(b1, forb1)| b1 < b2 && b2 % b1 == 0 && forb2 % b1 == forb1)
     });
     pairs
+}
+
+fn salle_mordell_certificates() -> &'static [SalleCertificate] {
+    SALLE_CERTIFICATES.get_or_init(|| {
+        // For x = rad*t and d0 | rad², x²/d0 = (rad²/d0)*t².
+        // Adding B = 4*rad*m changes t by m.
+        let mut result = Vec::new();
+        for m in (3u64..=5_000).step_by(4) {
+            if !MODULUS.is_multiple_of(4 * m) {
+                continue;
+            }
+            let allowed = MODULUS / (4 * m);
+            let mut choices = vec![1u64];
+            for prime in [2].into_iter().chain(SMALL_PRIMES) {
+                if allowed.is_multiple_of(prime) {
+                    let len = choices.len();
+                    for i in 0..len {
+                        let rad = choices[i] * prime;
+                        if rad <= 20_000 {
+                            choices.push(rad);
+                        }
+                    }
+                }
+            }
+            for &rad in &choices {
+                let b = 4 * rad * m;
+                let base_gcd = gcd(b, 840);
+                let mut divisors = vec![1u64];
+                for prime in [2].into_iter().chain(SMALL_PRIMES) {
+                    if rad.is_multiple_of(prime) {
+                        let len = divisors.len();
+                        for i in 0..len {
+                            divisors.push(divisors[i] * prime);
+                            divisors.push(divisors[i] * prime * prime);
+                        }
+                    }
+                }
+                for t in 0..m {
+                    let r = (b - m + 4 * rad * t) % b;
+                    if !BASE_RESIDUES
+                        .iter()
+                        .any(|&base| r % base_gcd == base as u64 % base_gcd)
+                    {
+                        continue;
+                    }
+                    let x = (r + m) / 4;
+                    let n = r % m;
+                    let x_mod = x % m;
+                    for &d0 in &divisors {
+                        let quotient = ((x as u128 * x as u128 / d0 as u128) % m as u128) as u64;
+                        for a in 0..=2 {
+                            if (n * x_mod + d0 * n.pow(a)).is_multiple_of(m)
+                                && (n * x_mod + quotient * n.pow(2 - a)).is_multiple_of(m)
+                            {
+                                result.push((b, r, m, d0, a));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result
+    })
 }
 
 #[inline(always)]
@@ -598,32 +785,81 @@ fn enumerate_divisor_residues(
 }
 
 fn is_prime_u64(n: u64) -> bool {
-    if n < 2 {
-        return false;
+    #[inline]
+    fn montgomery_mul(a: u64, b: u64, n: u64, neg_inv: u64) -> u64 {
+        let product = a as u128 * b as u128;
+        let multiplier = (product as u64).wrapping_mul(neg_inv);
+        let (sum, carry) = product.overflowing_add(multiplier as u128 * n as u128);
+        let upper = (sum >> 64) as u64;
+        // The quotient can have a 65th bit when n is close to u64::MAX.
+        let reduced = upper.wrapping_sub(n);
+        if carry | (upper >= n) { reduced } else { upper }
     }
-    for p in PRIMES_UNDER_256 {
-        if n == p {
-            return true;
-        }
-        if n.is_multiple_of(p) {
-            return false;
-        }
+
+    if n <= 251 {
+        return PRIMES_UNDER_256.binary_search(&n).is_ok();
+    }
+    if n & 1 == 0 {
+        return false;
     }
     let mut d = n - 1;
     let s = d.trailing_zeros();
     d >>= s;
-    for a in [2u64, 325, 9375, 28178, 450775, 9780504, 1795265022] {
-        if a % n == 0 {
-            continue;
-        }
-        let mut x = mod_pow(a % n, d, n);
-        if x == 1 || x == n - 1 {
+    let mut inv = 1u64;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(n.wrapping_mul(inv)));
+    }
+    let neg_inv = inv.wrapping_neg();
+    let remainder = u64::MAX % n;
+    let one = if remainder == n - 1 { 0 } else { remainder + 1 };
+    let minus_one = n - one;
+    let mut r2 = None;
+    let bases: &[u64] = if n < 2_152_302_898_747 {
+        &[2, 3, 5, 7, 11]
+    } else if n < 341_550_071_728_321 {
+        &[2, 3, 5, 7, 11, 13, 17]
+    } else {
+        &[2, 325, 9375, 28178, 450775, 9780504, 1795265022]
+    };
+    for &a in bases {
+        let mut x = if a == 2 {
+            let mut x = if one >= n - one {
+                one - (n - one)
+            } else {
+                one + one
+            };
+            for bit in (0..(63 - d.leading_zeros())).rev() {
+                x = montgomery_mul(x, x, n, neg_inv);
+                if d & (1u64 << bit) != 0 {
+                    x = if x >= n - x { x - (n - x) } else { x + x };
+                }
+            }
+            x
+        } else {
+            let a = a % n;
+            if a == 0 {
+                continue;
+            }
+            let r2 = *r2.get_or_insert_with(|| (one as u128 * one as u128 % n as u128) as u64);
+            let mut base = montgomery_mul(a, r2, n, neg_inv);
+            let mut exponent = d;
+            let mut x = one;
+            while exponent != 0 {
+                if exponent & 1 != 0 {
+                    x = montgomery_mul(x, base, n, neg_inv);
+                }
+                base = montgomery_mul(base, base, n, neg_inv);
+                exponent >>= 1;
+            }
+            x
+        };
+        if x == one || x == minus_one {
             continue;
         }
         let mut witness = true;
         for _ in 1..s {
-            x = ((x as u128 * x as u128) % n as u128) as u64;
-            if x == n - 1 {
+            x = montgomery_mul(x, x, n, neg_inv);
+            if x == minus_one {
                 witness = false;
                 break;
             }
@@ -633,18 +869,6 @@ fn is_prime_u64(n: u64) -> bool {
         }
     }
     true
-}
-
-fn mod_pow(mut base: u64, mut exp: u64, modulus: u64) -> u64 {
-    let mut result = 1u64;
-    while exp > 0 {
-        if exp & 1 != 0 {
-            result = ((result as u128 * base as u128) % modulus as u128) as u64;
-        }
-        base = ((base as u128 * base as u128) % modulus as u128) as u64;
-        exp >>= 1;
-    }
-    result
 }
 
 #[cfg(test)]
@@ -688,21 +912,151 @@ fn decompose_u64_with_limit(
     if p % 4 != 1 {
         return Ok(false);
     }
+    let small_primes = PRIMES_UNDER_2001.get_or_init(|| {
+        let mut composite = [false; 2001];
+        let mut primes = Vec::new();
+        for n in 2..=2000 {
+            if !composite[n] {
+                if n != 2 {
+                    let prime = n as u64;
+                    let mut inverse = 1u64;
+                    for _ in 0..6 {
+                        inverse =
+                            inverse.wrapping_mul(2u64.wrapping_sub(prime.wrapping_mul(inverse)));
+                    }
+                    primes.push((prime, inverse, u64::MAX / prime));
+                }
+                if n <= 44 {
+                    for multiple in (n * n..=2000).step_by(n) {
+                        composite[multiple] = true;
+                    }
+                }
+            }
+        }
+        primes
+    });
+    for m in (m_start..=m_limit.min(63)).step_by(4) {
+        let x = (p >> 2) + (m >> 2) + ((p & 3) + (m & 3)) / 4;
+        if m <= 31 {
+            let q = p as u128 * x as u128;
+            let p_mod_m = p % m;
+            let q_mod_m = p_mod_m * (x % m) % m;
+            let p_factors = [1, p as u128, p as u128 * p as u128];
+            let p_mod_powers = [1, p_mod_m, p_mod_m.pow(2) % m];
+            for (rad, sq_factor) in [
+                (1u64, 1u64),
+                (2, 2),
+                (2, 1),
+                (3, 3),
+                (3, 1),
+                (4, 4),
+                (4, 2),
+                (4, 1),
+                (5, 5),
+                (5, 1),
+                (6, 6),
+                (6, 3),
+                (6, 2),
+                (6, 1),
+            ] {
+                if !x.is_multiple_of(rad) {
+                    continue;
+                }
+                let d0 = rad * rad / sq_factor;
+                let qx = x / rad % m;
+                let quotient = qx * qx * sq_factor % m;
+                for power in 0..=2 {
+                    let Some(d) = (d0 as u128).checked_mul(p_factors[power]) else {
+                        continue;
+                    };
+                    if d <= q
+                        && (q_mod_m + d0 % m * p_mod_powers[power] % m).is_multiple_of(m)
+                        && (q_mod_m + quotient * p_mod_powers[2 - power] % m).is_multiple_of(m)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let mut residual = x;
+        let mut factors = [(0u64, 0u32); 16];
+        let mut count = 0;
+        if residual != 0 {
+            let exponent = residual.trailing_zeros();
+            if exponent != 0 {
+                residual >>= exponent;
+                factors[count] = (2, exponent);
+                count += 1;
+            }
+        }
+        for &(prime, inverse, limit) in small_primes {
+            if prime * prime > residual {
+                if residual > 1 && residual <= 2000 {
+                    factors[count] = (residual, 1);
+                    count += 1;
+                }
+                break;
+            }
+            if residual.wrapping_mul(inverse) <= limit {
+                let mut exponent = 0;
+                while residual.wrapping_mul(inverse) <= limit {
+                    residual = residual.wrapping_mul(inverse);
+                    exponent += 1;
+                }
+                factors[count] = (prime, exponent);
+                count += 1;
+            }
+        }
+        let x_sq = x as u128 * x as u128;
+        if decompose_u64_divisor_fallback(
+            p,
+            m,
+            x,
+            x_sq,
+            p as u128 * x as u128,
+            &factors[..count],
+            fallback_divisors,
+        )? {
+            return Ok(true);
+        }
+    }
     for m in (m_start..=m_limit).step_by(4) {
-        let x = ((p as u128 + m as u128) / 4) as u64;
+        let x = (p >> 2) + (m >> 2) + ((p & 3) + (m & 3)) / 4;
         let q = p as u128 * x as u128;
         let x_sq = x as u128 * x as u128;
         let p_mod_m = p % m;
         let q_mod_m = p_mod_m * (x % m) % m;
         let p_factors = [1, p as u128, (p as u128) * (p as u128)];
         let p_mod_powers = [1, p_mod_m, p_mod_m.pow(2) % m];
+        let x_mod_m = x % m;
         for power in 0..=2 {
             if p_factors[power] <= q
                 && (q_mod_m + p_mod_powers[power]).is_multiple_of(m)
-                && (q_mod_m + p_mod_powers[2 - power] * (x_sq % m as u128) as u64 % m)
+                && (q_mod_m + p_mod_powers[2 - power] * (x_mod_m * x_mod_m % m) % m)
                     .is_multiple_of(m)
             {
                 return Ok(true);
+            }
+        }
+        for prime in PRIMES_UNDER_256 {
+            if !x.is_multiple_of(prime) {
+                continue;
+            }
+            for d0 in [prime, prime * prime] {
+                let d0_mod_m = d0 % m;
+                for power in 0..=2 {
+                    let Some(d) = (d0 as u128).checked_mul(p_factors[power]) else {
+                        continue;
+                    };
+                    if d > q || !(q_mod_m + d0_mod_m * p_mod_powers[power] % m).is_multiple_of(m) {
+                        continue;
+                    }
+                    let qx = x / prime % m;
+                    let quotient = qx * qx % m * if d0 == prime { prime % m } else { 1 } % m;
+                    if (q_mod_m + quotient * p_mod_powers[2 - power] % m).is_multiple_of(m) {
+                        return Ok(true);
+                    }
+                }
             }
         }
         let (factors, factor_count) = factor_u64_small(x);
@@ -750,25 +1104,8 @@ fn decompose_u64_with_limit(
             }
             continue;
         }
-        for &d0 in &divisors[..divisor_count] {
-            for p_power in 0..=2 {
-                let p_factor = p_factors[p_power];
-                let Some(d) = d0.checked_mul(p_factor) else {
-                    continue;
-                };
-                if d > q {
-                    continue;
-                }
-                if !(q_mod_m + (d % m as u128) as u64).is_multiple_of(m) {
-                    continue;
-                }
-                let x_sq_div_d0 = x_sq / d0;
-                let q_sq_div_d_mod_m =
-                    p_mod_powers[2 - p_power] * ((x_sq_div_d0 % m as u128) as u64) % m;
-                if (q_mod_m + q_sq_div_d_mod_m).is_multiple_of(m) {
-                    return Ok(true);
-                }
-            }
+        if decompose_u64_check_divisors(p, m, x, x_sq, q, &divisors[..divisor_count]) {
+            return Ok(true);
         }
     }
     // The bounded fast search is not a proof of non-existence.
@@ -801,36 +1138,71 @@ fn decompose_u64_divisor_fallback(
             }
         }
     }
-    let q_mod_m = (p % m) * (x % m) % m;
+    Ok(decompose_u64_check_divisors(p, m, x, x_sq, q, divisors))
+}
+
+fn decompose_u64_check_divisors(
+    p: u64,
+    m: u64,
+    x: u64,
+    x_sq: u128,
+    q: u128,
+    divisors: &[u128],
+) -> bool {
+    let p_mod_m = p % m;
+    let q_mod_m = p_mod_m * (x % m) % m;
+    let p_factors = [1, p as u128, (p as u128) * (p as u128)];
+    let p_mod_powers = [1 % m, p_mod_m, p_mod_m.pow(2) % m];
     for &d0 in divisors.iter() {
-        let x_sq_div_d0 = x_sq / d0;
-        for p_power in 0..=2u32 {
-            let Some(p_factor) = (p as u128).checked_pow(p_power) else {
-                continue;
-            };
-            let Some(d) = d0.checked_mul(p_factor) else {
+        let quotient_mod_m = if x_sq <= u64::MAX as u128 {
+            (x_sq as u64 / d0 as u64) % m
+        } else {
+            ((x_sq / d0) % m as u128) as u64
+        };
+        for p_power in 0..=2 {
+            let Some(d) = d0.checked_mul(p_factors[p_power]) else {
                 continue;
             };
             if d > q || !(q_mod_m + (d % m as u128) as u64).is_multiple_of(m) {
                 continue;
             }
-            let quotient_mod_m =
-                ((p % m).pow(2 - p_power) % m) * ((x_sq_div_d0 % m as u128) as u64) % m;
-            if (q_mod_m + quotient_mod_m).is_multiple_of(m) {
-                return Ok(true);
+            if (q_mod_m + p_mod_powers[2 - p_power] * quotient_mod_m % m).is_multiple_of(m) {
+                return true;
             }
         }
     }
-    Ok(false)
+    false
 }
 
 fn factor_u64_small(n: u64) -> ([(u64, u32); 16], usize) {
     let mut factors = [(0u64, 0u32); 16];
+    let mut len = 0;
+    let mut residual = n;
+    if residual < 2 {
+        return (factors, len);
+    }
+    for &prime in &PRIMES_UNDER_256 {
+        if residual.is_multiple_of(prime) {
+            let mut exponent = 0;
+            while residual.is_multiple_of(prime) {
+                residual /= prime;
+                exponent += 1;
+            }
+            factors[len] = (prime, exponent);
+            len += 1;
+        }
+        if residual == 1 {
+            return (factors, len);
+        }
+    }
+    if is_prime_u64(residual) {
+        factors[len] = (residual, 1);
+        return (factors, len + 1);
+    }
     let mut prime_factors = [0; 64];
     let mut prime_count = 0;
-    factor_u64_rho(n, &mut prime_factors, &mut prime_count);
+    factor_u64_rho(residual, &mut prime_factors, &mut prime_count);
     prime_factors[..prime_count].sort_unstable();
-    let mut len = 0;
     for &prime in &prime_factors[..prime_count] {
         if len > 0 && factors[len - 1].0 == prime {
             factors[len - 1].1 += 1;
@@ -839,6 +1211,7 @@ fn factor_u64_small(n: u64) -> ([(u64, u32); 16], usize) {
             len += 1;
         }
     }
+    factors[..len].sort_unstable_by_key(|&(prime, _)| prime);
     (factors, len)
 }
 
@@ -897,10 +1270,18 @@ fn factor_u64_rho(n: u64, factors: &mut [u64; 64], len: &mut usize) {
     let mut c = 1u64;
     loop {
         let (mut x, mut y, mut divisor) = (2u64, 2u64, 1u64);
+        let c_mod = c % n;
         while divisor == 1 {
-            x = ((mod_mul(x, x, n) as u128 + c as u128) % n as u128) as u64;
-            y = ((mod_mul(y, y, n) as u128 + c as u128) % n as u128) as u64;
-            y = ((mod_mul(y, y, n) as u128 + c as u128) % n as u128) as u64;
+            let step = |value| {
+                let square = mod_mul(value, value, n);
+                if square >= n - c_mod {
+                    square - (n - c_mod)
+                } else {
+                    square + c_mod
+                }
+            };
+            x = step(x);
+            y = step(step(y));
             divisor = gcd(x.abs_diff(y), n);
         }
         if divisor != n {
@@ -913,12 +1294,71 @@ fn factor_u64_rho(n: u64, factors: &mut [u64; 64], len: &mut usize) {
 }
 
 fn mod_mul(a: u64, b: u64, modulus: u64) -> u64 {
-    ((a as u128 * b as u128) % modulus as u128) as u64
+    debug_assert!(modulus > 0 && a < modulus && b < modulus);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let product = a as u128 * b as u128;
+        let low = product as u64;
+        let mut high = (product >> 64) as u64;
+        // Reduced operands ensure high < modulus, so div cannot overflow.
+        unsafe {
+            std::arch::asm!(
+                "div {modulus}",
+                modulus = in(reg) modulus,
+                inout("rax") low => _,
+                inout("rdx") high,
+                options(pure, nomem, nostack),
+            );
+        }
+        high
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ((a as u128 * b as u128) % modulus as u128) as u64
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_sieve_preserves_small_primes_and_matches_trial_division() {
+        for start in [
+            0u64,
+            37,
+            65_000,
+            MODULUS - 2_000,
+            6_418_668_908_089,
+            u64::MAX - 4_000,
+        ] {
+            let len = 4_000usize;
+            let mut bits = vec![u64::MAX; len.div_ceil(64)];
+            sieve_candidate_bits(&EsBigUint::from_u64(start), &mut bits, len - 1);
+            for offset in 0..len {
+                let value = start as u128 + offset as u128;
+                let expected = SIEVE_PRIMES
+                    .get_or_init(sieve_primes)
+                    .iter()
+                    .all(|&prime| value == prime as u128 || !value.is_multiple_of(prime as u128));
+                assert_eq!(
+                    (bits[offset / 64] >> (offset % 64)) & 1 != 0,
+                    expected,
+                    "start={start}, offset={offset}"
+                );
+            }
+        }
+        let start = EsBigUint::from_limbs(&[u64::MAX - 50, u64::MAX, 1]);
+        let mut bits = vec![u64::MAX; 4];
+        sieve_candidate_bits(&start, &mut bits, 255);
+        for offset in 0..256 {
+            let expected = SIEVE_PRIMES
+                .get_or_init(sieve_primes)
+                .iter()
+                .all(|&prime| !(start.rem_u64(prime) + offset as u64).is_multiple_of(prime));
+            assert_eq!((bits[offset / 64] >> (offset % 64)) & 1 != 0, expected);
+        }
+    }
 
     #[test]
     fn residual_divisor_pairs_are_complementary() {
@@ -979,6 +1419,44 @@ mod tests {
     }
 
     #[test]
+    fn register_batch_matches_general_path() {
+        for start in [
+            1u64,
+            6_418_668_908_089,
+            MODULUS - 1_000,
+            u64::MAX - 20_000_000_000,
+        ] {
+            let mut current = BigUint::from_u128(start as u128);
+            let mut reference_current = current;
+            let mut fast = ErdosStraussEngine::new(&current);
+            let mut reference = ErdosStraussEngine::new(&current);
+            let mut calendar = [0; CALENDAR_DIGITS];
+            let mut reference_calendar = calendar;
+            let mut iter = 17;
+            let mut reference_iter = iter;
+            let actual = fast.process_batch(&mut calendar, &mut iter, &mut current);
+            let expected = reference.process_batch_general(
+                &mut reference_calendar,
+                &mut reference_iter,
+                &mut reference_current,
+            );
+            assert_eq!(actual, expected, "start={start}");
+            assert_eq!(current, reference_current);
+            assert_eq!(
+                (fast.index, fast.next_residue, fast.residue, fast.number),
+                (
+                    reference.index,
+                    reference.next_residue,
+                    reference.residue,
+                    reference.number
+                )
+            );
+            assert_eq!(iter, reference_iter);
+            assert_eq!(calendar, reference_calendar);
+        }
+    }
+
+    #[test]
     fn delta_table_matches_stepwise_candidates() {
         assert_eq!(
             generate_test_segment(0, 840),
@@ -1005,6 +1483,44 @@ mod tests {
     }
 
     #[test]
+    fn reduced_filter_is_periodic() {
+        assert!(MODULUS.is_multiple_of(840));
+        assert!(SEGMENT_PRIMES.iter().all(|p| MODULUS.is_multiple_of(*p)));
+        assert!(
+            mordell_pairs()
+                .iter()
+                .all(|&(b, _)| MODULUS.is_multiple_of(b))
+        );
+        let pairs = mordell_pairs();
+        for r in 0..50_000 {
+            assert_eq!(
+                mordell_filter(r, &pairs),
+                mordell_filter(r + MODULUS, &pairs)
+            );
+        }
+    }
+
+    #[test]
+    fn batch_factor_filter_matches_trial_division() {
+        let primes = [
+            37u64, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127,
+        ];
+        for n in 0..100_000 {
+            let expected = n > 127 && primes.iter().any(|&p| n % p == 0);
+            assert_eq!(has_batch_factor(&EsBigUint::from_u64(n)), expected, "n={n}");
+        }
+        for n in [
+            EsBigUint::from_limbs(&[0, 1]),
+            EsBigUint::from_limbs(&[u64::MAX, u64::MAX, 1]),
+        ] {
+            assert_eq!(
+                has_batch_factor(&n),
+                primes.iter().any(|&p| n.rem_u64(p) == 0)
+            );
+        }
+    }
+
+    #[test]
     fn cursor_matches_direct_candidates_at_boundaries_and_resume() {
         let pairs = MORDELL_PAIRS.get_or_init(mordell_pairs);
         let allowed = |r: u64| {
@@ -1016,16 +1532,12 @@ mod tests {
             let current = BigUint::from_u128(start as u128);
             let engine = ErdosStraussEngine::new(&current);
             let expected = (start..).find(|n| allowed(n % MODULUS)).unwrap();
-            let actual = if engine.index == engine.deltas.len() {
-                engine.next_residue % MODULUS
-            } else {
-                engine.next_residue
-            };
+            let actual = engine.next_residue;
             assert_eq!(actual, expected % MODULUS, "start={start}");
-            if engine.index < engine.deltas.len() {
+            if engine.index < engine.table.len() {
                 let next = (expected + 1..).find(|n| allowed(n % MODULUS)).unwrap();
                 assert_eq!(
-                    (actual + engine.deltas[engine.index] as u64) % MODULUS,
+                    (actual + engine.table.delta(engine.index) as u64) % MODULUS,
                     next % MODULUS
                 );
             }
@@ -1063,7 +1575,7 @@ mod tests {
     fn cursor_locates_each_candidate_and_next_gap() {
         let mut deltas = Vec::new();
         let mut keep = Vec::new();
-        generate_segment_into(0, SEG_LEN, &mut deltas, &mut keep);
+        generate_segment_into(0, 100_000, &mut deltas, &mut keep);
         let first = first_segment_candidate(0);
         let mut candidate = first;
         for (index, &delta) in deltas.iter().enumerate() {
@@ -1103,7 +1615,12 @@ mod tests {
 
     #[test]
     fn mordell_pair_reduction_preserves_filter() {
-        let full = mordell_pairs_unreduced();
+        let mut full = mordell_pairs_unreduced();
+        full.extend(
+            salle_mordell_certificates()
+                .iter()
+                .map(|&(b, r, _, _, _)| (b, r)),
+        );
         let reduced = mordell_pairs();
         assert!(reduced.len() < full.len());
         for r in 0..50_000 {
@@ -1111,6 +1628,40 @@ mod tests {
             let after = mordell_filter(r, &reduced);
             assert_eq!(before, after, "residue {r}");
         }
+    }
+
+    #[test]
+    fn salle_certificates_produce_exact_identities() {
+        let certificates = salle_mordell_certificates();
+        assert!(!certificates.is_empty());
+        for &(b, r, m, d0, a) in certificates {
+            assert!(MODULUS.is_multiple_of(b));
+            let rad = b / (4 * m);
+            assert!((rad * rad).is_multiple_of(d0));
+            let first = m + 1 + (r + b - (m + 1) % b) % b;
+            for n in (first..=m + 1 + 5 * b).step_by(b as usize) {
+                let n = n as u128;
+                let m = m as u128;
+                let d0 = d0 as u128;
+                assert!((n + m).is_multiple_of(4 * rad as u128));
+                let x = (n + m) / 4;
+                assert!((x * x).is_multiple_of(d0));
+                let d = d0 * n.pow(a);
+                let q = n * x;
+                assert!((q * q).is_multiple_of(d));
+                assert!((q + d).is_multiple_of(m));
+                assert!((q + q * q / d).is_multiple_of(m));
+                let y = (q + d) / m;
+                let z = (q + q * q / d) / m;
+                assert!(x > 0 && y > 0 && z > 0);
+                // Cross-cancel before multiplying to keep the exact identity in u128.
+                assert_eq!(m * x, m * (n + m) / 4);
+                assert_eq!((q + d) * m, y * m * m);
+                assert_eq!((q + q * q / d) * m, z * m * m);
+                assert_eq!(d * (q * q / d), q * q);
+            }
+        }
+        assert_eq!(decompose_u64(1_352_521), Ok(true));
     }
 
     #[test]
@@ -1244,31 +1795,234 @@ mod tests {
     }
 
     #[test]
+    fn primality_matches_u128_reference() {
+        fn reference(n: u64) -> bool {
+            if n < 2 {
+                return false;
+            }
+            if n.is_multiple_of(2) {
+                return n == 2;
+            }
+            let s = (n - 1).trailing_zeros();
+            let d = (n - 1) >> s;
+            for a in [2u64, 325, 9375, 28178, 450775, 9780504, 1795265022] {
+                let mut base = a % n;
+                if base == 0 {
+                    continue;
+                }
+                let mut x = 1u64;
+                let mut exponent = d;
+                while exponent != 0 {
+                    if exponent & 1 != 0 {
+                        x = (x as u128 * base as u128 % n as u128) as u64;
+                    }
+                    base = (base as u128 * base as u128 % n as u128) as u64;
+                    exponent >>= 1;
+                }
+                if x == 1 || x == n - 1 {
+                    continue;
+                }
+                let mut passed = false;
+                for _ in 1..s {
+                    x = (x as u128 * x as u128 % n as u128) as u64;
+                    if x == n - 1 {
+                        passed = true;
+                        break;
+                    }
+                }
+                if !passed {
+                    return false;
+                }
+            }
+            true
+        }
+
+        for (n, expected) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (3, true),
+            (341, false),
+            (2_047, false),
+            (1_373_653, false),
+            (3_215_031_751, false),
+            (341_550_071_728_321, false),
+            (3_825_123_056_546_413_051, false),
+            (18_446_744_073_709_551_557, true),
+            (u64::MAX, false),
+        ] {
+            assert_eq!(reference(n), expected, "reference n={n}");
+            assert_eq!(is_prime_u64(n), expected, "n={n}");
+        }
+        for n in (0..100_000).chain((u64::MAX - 10_000)..=u64::MAX) {
+            assert_eq!(is_prime_u64(n), reference(n), "n={n}");
+        }
+        for boundary in [2_152_302_898_747u64, 341_550_071_728_321] {
+            for n in boundary - 1_000..=boundary + 1_000 {
+                assert_eq!(is_prime_u64(n), reference(n), "n={n}");
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..50_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            assert_eq!(is_prime_u64(state), reference(state), "n={state}");
+        }
+    }
+
+    #[test]
+    fn modular_multiplication_matches_u128_reference() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for modulus in [1, 2, 3, 1 << 32, (1 << 63) + 1, u64::MAX - 58, u64::MAX] {
+            for value in [0, 1, modulus / 2, modulus - 1] {
+                for other in [0, 1, modulus / 2, modulus - 1] {
+                    let a = value % modulus;
+                    let b = other % modulus;
+                    assert_eq!(
+                        mod_mul(a, b, modulus),
+                        ((a as u128 * b as u128) % modulus as u128) as u64
+                    );
+                }
+            }
+            for _ in 0..10_000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let a = state % modulus;
+                state = state.wrapping_mul(0xda94_2042_e4dd_58b5).wrapping_add(1);
+                let b = state % modulus;
+                assert_eq!(
+                    mod_mul(a, b, modulus),
+                    ((a as u128 * b as u128) % modulus as u128) as u64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_prime_inverse_divisibility_matches_remainder() {
+        let _ = decompose_u64_with_limit(5, 3, 3, &mut Vec::new());
+        let primes = PRIMES_UNDER_2001.get().unwrap();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for &(prime, inverse, limit) in primes {
+            assert_eq!(prime.wrapping_mul(inverse), 1);
+            let largest_multiple = u64::MAX / prime * prime;
+            for value in [
+                0,
+                1,
+                prime - 1,
+                prime,
+                prime + 1,
+                largest_multiple - 1,
+                largest_multiple,
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    value.wrapping_mul(inverse) <= limit,
+                    value % prime == 0,
+                    "value={value}, prime={prime}"
+                );
+            }
+            for _ in 0..1_000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                assert_eq!(
+                    state.wrapping_mul(inverse) <= limit,
+                    state.is_multiple_of(prime),
+                    "value={state}, prime={prime}"
+                );
+                let multiple = (state % (limit + 1)) * prime;
+                assert!(multiple.wrapping_mul(inverse) <= limit);
+            }
+        }
+        for value in [0, 1, 2, 3, u64::MAX - 1, u64::MAX] {
+            assert_eq!(value & 1 == 0, value % 2 == 0);
+        }
+    }
+
+    #[test]
     fn divisor_stack_overflow_uses_reusable_fallback() {
-        let p = 1_361_357u64;
-        let x = p.div_ceil(4);
+        let p = 36_941u64;
+        let x = (p + 19) / 4;
         let (factors, count) = factor_u64_small(x);
         let divisor_count: usize = factors[..count]
             .iter()
             .map(|&(_, exponent)| 2 * exponent as usize + 1)
             .product();
-        assert_eq!(divisor_count, 1_215);
+        assert_eq!(divisor_count, 567);
         assert!(divisor_count > DIVISOR_STACK_CAPACITY);
         let mut divisors = Vec::new();
-        assert_eq!(decompose_u64_with_limit(p, 3, 3, &mut divisors), Ok(true));
+        let run = |divisors: &mut Vec<u128>| {
+            decompose_u64_divisor_fallback(
+                p,
+                19,
+                x,
+                x as u128 * x as u128,
+                p as u128 * x as u128,
+                &factors[..count],
+                divisors,
+            )
+        };
+        assert_eq!(run(&mut divisors), Ok(true));
         assert_eq!(divisors.len(), divisor_count);
         let capacity = divisors.capacity();
-        assert_eq!(decompose_u64_with_limit(p, 3, 3, &mut divisors), Ok(true));
+        assert_eq!(run(&mut divisors), Ok(true));
         assert_eq!(divisors.capacity(), capacity);
+    }
+
+    #[test]
+    fn partial_divisor_search_matches_full_enumeration() {
+        let mut fast_buffer = Vec::new();
+        let mut reference_buffer = Vec::new();
+        for p in (5u64..2_000).step_by(4) {
+            for m in (3u64..=31).step_by(4) {
+                let x = (p + m) / 4;
+                let q = p as u128 * x as u128;
+                let x_sq = x as u128 * x as u128;
+                let (factors, count) = factor_u64_small(x);
+                let expected = decompose_u64_divisor_fallback(
+                    p,
+                    m,
+                    x,
+                    x_sq,
+                    q,
+                    &factors[..count],
+                    &mut reference_buffer,
+                )
+                .unwrap();
+                let actual = decompose_u64_with_limit(p, m, m, &mut fast_buffer);
+                assert_eq!(
+                    actual,
+                    if expected {
+                        Ok(true)
+                    } else {
+                        Err(ArithmeticError::SearchLimit)
+                    },
+                    "p={p}, m={m}"
+                );
+            }
+        }
     }
 
     #[test]
     #[ignore]
     fn benchmark_saved_start() {
         let mut current = BigUint::from_u128(6_418_668_908_089);
+        let load_start = std::time::Instant::now();
         let mut engine = ErdosStraussEngine::new(&current);
+        eprintln!(
+            "sieve initialization: {:?}; candidates: {}",
+            load_start.elapsed(),
+            engine.table.len()
+        );
         let mut calendar = [0; CALENDAR_DIGITS];
         let mut iter = 0;
+        engine
+            .process_batch(&mut calendar, &mut iter, &mut current)
+            .unwrap()
+            .unwrap();
         let start = std::time::Instant::now();
         let mut processed = 0u128;
         while start.elapsed().as_secs_f64() < 2.0 {
@@ -1290,12 +2044,14 @@ mod tests {
         let mut deltas = Vec::new();
         let mut keep = Vec::new();
         let start = std::time::Instant::now();
+        let mut candidates = 0usize;
         for i in 0..1000 {
             generate_segment_into(i * SEG_LEN, SEG_LEN, &mut deltas, &mut keep);
+            candidates += deltas.len();
         }
         eprintln!(
-            "segment generation: {:.0} numbers/s",
-            1000.0 * SEG_LEN as f64 / start.elapsed().as_secs_f64()
+            "segment generation: {:.0} numbers/s, {candidates} candidates in 1000 segments",
+            1000.0 * SEG_LEN as f64 / start.elapsed().as_secs_f64(),
         );
     }
 
@@ -1304,39 +2060,21 @@ mod tests {
     fn benchmark_candidate_stages() {
         let start_number = 6_418_668_908_089u64;
         let mut engine = ErdosStraussEngine::new(&BigUint::from_u128(start_number as u128));
-        let mut candidate = start_number
-            + (engine.next_residue + MODULUS - engine.residue) % MODULUS;
+        let first_distance = (engine.next_residue + MODULUS - engine.residue) % MODULUS;
+        let mut candidate = start_number + first_distance;
         let mut samples = Vec::with_capacity(300_000);
-        let mut segments = 0;
+        let mut wraps = 0;
         while samples.len() < samples.capacity() {
-            if engine.index == engine.deltas.len() {
-                engine.segment_start += SEG_LEN.min(MODULUS - engine.segment_start);
-                if engine.segment_start == MODULUS {
-                    engine.segment_start = 0;
-                }
-                generate_segment_into(
-                    engine.segment_start,
-                    SEG_LEN.min(MODULUS - engine.segment_start),
-                    &mut engine.deltas,
-                    &mut engine.keep_buf,
-                );
-                engine.index = 0;
-                segments += 1;
-                continue;
-            }
             samples.push(candidate);
-            candidate += engine.deltas[engine.index] as u64;
+            candidate += engine.table.delta(engine.index) as u64;
             engine.index += 1;
+            if engine.index == engine.table.len() {
+                engine.index = 0;
+                wraps += 1;
+            }
         }
         let start = std::time::Instant::now();
-        let survivors: Vec<_> = samples
-            .iter()
-            .copied()
-            .filter(|&n| !has_stream_factor(&EsBigUint::from_u64(n)))
-            .collect();
-        let filter_time = start.elapsed();
-        let start = std::time::Instant::now();
-        let primes: Vec<_> = survivors
+        let primes: Vec<_> = samples
             .iter()
             .copied()
             .filter(|&n| is_prime_u64(n))
@@ -1348,13 +2086,11 @@ mod tests {
             assert!(decompose_u64_deep(p, &mut divisors).unwrap());
         }
         eprintln!(
-            "candidates {}, span {}, segment transitions {}, survivors {}, primes {}; filter {:?}, primality {:?}, decomposition {:?}",
+            "candidates {}, span {}, period wraps {}, primes {}; primality {:?}, decomposition {:?}",
             samples.len(),
             candidate - start_number,
-            segments,
-            survivors.len(),
+            wraps,
             primes.len(),
-            filter_time,
             primality_time,
             start.elapsed()
         );
