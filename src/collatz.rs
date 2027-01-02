@@ -196,6 +196,7 @@ impl<const LIMBS: usize> BigUintN<LIMBS> {
         rem as u64
     }
 
+    #[cfg(test)]
     pub(super) fn div_small(&mut self, divisor: u64) {
         let mut rem = 0u128;
         for limb in self.limbs[..self.len].iter_mut().rev() {
